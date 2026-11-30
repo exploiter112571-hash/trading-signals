@@ -287,6 +287,72 @@ def compute_shadow_components(conn, now_ts):
     return shadow
 
 
+# --- feed health (KNOWN_RISKS #2: a dead feed used to look like a quiet one) ---
+# Each feed's newest row must be younger than its max age; otherwise it is
+# "down". One Telegram message when a feed has been down for
+# FEED_DOWN_ALERT_SECONDS, one when it recovers. State lives in feed_status
+# so alerts aren't repeated every 15 minutes.
+FEED_MAX_AGE_SECONDS = {
+    # feed: (table, timestamp column, max age)
+    "polymarket_odds": ("odds", "ts", MAX_LATEST_AGE_SECONDS),
+    "jets": ("jets", "ts", MAX_LATEST_AGE_SECONDS),
+    "gdelt": ("gdelt", "ts", MAX_LATEST_AGE_SECONDS),
+    "gdelt_v2": ("gdelt_v2", "export_ts", GDELT_V2_MAX_LATEST_AGE_SECONDS),
+    "mil_jets": ("mil_jets", "ts", MAX_LATEST_AGE_SECONDS),
+    "gnss": ("gnss", "ts", MAX_LATEST_AGE_SECONDS),
+}
+FEED_DOWN_ALERT_SECONDS = 60 * 60
+
+FEED_STATUS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS feed_status (
+    feed TEXT PRIMARY KEY,
+    down_since INTEGER,          -- NULL while healthy
+    alerted INTEGER NOT NULL DEFAULT 0
+)
+"""
+
+
+def check_feed_health(conn, now_ts, vix_ok):
+    """Return {feed: age_seconds or None if no data} for feeds that are down,
+    update feed_status, and return the list of alert lines to send."""
+    conn.execute(FEED_STATUS_SCHEMA)
+    down = {}
+    for feed, (table, col, max_age) in FEED_MAX_AGE_SECONDS.items():
+        try:
+            latest = conn.execute(f"SELECT MAX({col}) FROM {table}").fetchone()[0]
+        except sqlite3.OperationalError:
+            latest = None
+        age = None if latest is None else now_ts - latest
+        if age is None or age > max_age:
+            down[feed] = age
+    if not vix_ok:
+        down["vix"] = None
+
+    messages = []
+    known = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT feed, down_since, alerted FROM feed_status")}
+    for feed in list(FEED_MAX_AGE_SECONDS) + ["vix"]:
+        down_since, alerted = known.get(feed, (None, 0))
+        if feed in down:
+            if down_since is None:
+                down_since, alerted = now_ts, 0
+            if not alerted and now_ts - down_since >= FEED_DOWN_ALERT_SECONDS:
+                age = down[feed]
+                age_txt = "no data at all" if age is None else f"newest row {age // 60} min old"
+                messages.append(f"DOWN  {feed}: {age_txt}")
+                alerted = 1
+        else:
+            if down_since is not None and alerted:
+                messages.append(f"RECOVERED  {feed} (down {(now_ts - down_since) // 60} min)")
+            down_since, alerted = None, 0
+        conn.execute(
+            "INSERT INTO feed_status (feed, down_since, alerted) VALUES (?, ?, ?) "
+            "ON CONFLICT(feed) DO UPDATE SET down_since = excluded.down_since, alerted = excluded.alerted",
+            (feed, down_since, alerted),
+        )
+    conn.commit()
+    return down, messages
+
+
 def main():
     # Run header so failures in the cron log can be dated.
     print(f"--- {datetime.now().isoformat(timespec='seconds')}", flush=True)
@@ -326,7 +392,15 @@ def main():
         (now_ts, score, json.dumps(components)),
     )
     conn.commit()
+
+    down, health_messages = check_feed_health(conn, now_ts, vix_component.get("raw_vix") is not None)
     conn.close()
+    if down:
+        print("Feeds down: " + ", ".join(f"{f} ({'no data' if a is None else f'{a // 60} min'})" for f, a in down.items()))
+    if health_messages:
+        text = "Pipeline feed health:\n" + "\n".join(health_messages)
+        sent = send_telegram_message(text)
+        print(text + ("" if sent else "\n(Telegram NOT sent, see above)"))
 
     print(f"Score: {score}/100")
     print(json.dumps(components, indent=2))
