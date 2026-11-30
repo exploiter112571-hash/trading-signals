@@ -82,6 +82,15 @@ Snapshot as of 2026-11-11. Only the first group feeds the score; several collect
 
 Known gaps / candidate improvements: the Israel next-PM markets match the "israel" keyword but are domestic politics, diluting the market-delta component; Kalshi and FRED (e.g. the HY credit spread as a second stress gauge beside VIX) are collected but unused; collection pauses whenever the host PC sleeps (GTC stops live at IBKR and are unaffected).
 
+## research/ — does the score predict anything?
+
+Multi-year validation of the score components that have history, kept apart from the live pipeline:
+
+- **`backfill_gdelt_daily.py`** — downloads GDELT 1.0 daily event files (2018 onwards by default) and stores daily Gulf/Hormuz event, material-conflict and violence counts, plus the worldwide total for normalisation, in `research/research.db` (gitignored). Uses the same Gulf definition as `poller.py`. Resumable; ~3 GB/year downloaded and discarded.
+- **`validate_signal.py`** — tests the GDELT component (as scored live, and as a 30-day z-score) and GDELT+VIX against forward returns and move sizes of Brent, XLE, FRO and JETS, and OVX changes, with no lookahead (day-t signal vs returns from close t+1). Includes a spike-day comparison and an event study of 16 Gulf escalations from 2019 to 2025. Writes `research/VALIDATION_RESULTS.md`.
+
+The Polymarket and jets components (60 of the 100 points) have only weeks of history and are not covered yet.
+
 ## data/ — CSV snapshot of collected data
 
 `./export_data.sh` exports the pipeline's data to `data/` (timestamp in `data/EXPORTED_AT`): composite scores with full component breakdown (`scores.csv`), Gulf jet counts, GDELT event counts, the pipeline's Polymarket odds, the standalone Polymarket odds history, macro prices and FRED series. The live `.db` files stay out of git; the Kalshi (~10 GB) and Polymarket market dumps (~3 GB) are far above GitHub's 100 MB file limit and are not exported. Snapshots are only as fresh as the last export + commit.

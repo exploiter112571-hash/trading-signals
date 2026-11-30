@@ -31,8 +31,18 @@ Osiris, a third-party app run locally, and Osiris scrapes community feeds.
   for weeks. Fixed by also counting headlines that name Gulf places.
 - **No timestamps:** it gives no per-event times, so the count is a snapshot
   of what is live now, not a true 6-hour window.
-- **Would do:** alert when a feed returns 0 or errors instead of recording it
-  as a quiet reading; move to official sources where possible.
+- **Rate limits:** each run sent ~9 adsb.lol requests within seconds (Osiris
+  tiles, `/v2/mil`, four GNSS anchors through God's Eye View), so the
+  military-jets and GNSS feeds got HTTP 429 most runs; GNSS stored nothing
+  from 2026-11-19 to 2026-11-30. Fixed 2026-11-30: requests are spaced 3 s
+  apart and a 429 is retried after a pause.
+- **Done (2026-11-30):** a jets reading of 0 is now treated as a broken feed
+  and not stored, and `scorer.py` checks every feed's freshness each run.
+  A feed stale for over an hour sends one Telegram "DOWN" message, and its
+  recovery sends one "RECOVERED" (state in the `feed_status` table).
+  Not covered: if the PC itself is off, nothing runs to send the alert; that
+  needs an external dead-man's switch or an always-on host (risk 1).
+- **Would do:** move to official sources where possible.
 
 ## 3. The score is uncalibrated and partly measures the wrong thing
 
@@ -42,7 +52,11 @@ Osiris, a third-party app run locally, and Osiris scrapes community feeds.
 - **Thresholds were set by hand:** +20 points of odds movement, double the
   7-day average, VIX 12–32. None of them was tuned on data. The backtest
   (`scripts/backtest.py`) is rough, and the jets baseline has existed only
-  since 2026-11-12.
+  since 2026-11-12. `research/` now tests the GDELT and VIX components
+  against 2018+ market data. Result (`research/FINDINGS.md`): GDELT detects
+  events on the day but does not forecast returns or move size; all the
+  predictive power comes from VIX, which is public. The Polymarket and jets
+  components still have only weeks of history and are untested.
 - **Market signal is diluted:** it averages about 50 markets, including
   Israeli domestic-politics ones that the "israel" keyword catches. A real
   spike in one Hormuz market gets washed out.
