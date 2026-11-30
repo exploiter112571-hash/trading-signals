@@ -129,6 +129,28 @@ GEV_BASE_URL = "http://localhost:4173"
 GEV_TIMEOUT_SECONDS = 30
 GEV_GNSS_ANCHORS = [(24, 51), (28, 51), (24, 56), (28, 56)]
 
+# adsb.lol rate-limits bursts. Each run used to fire ~9 adsb.lol reads within
+# seconds (4 Osiris tiles + retry, /v2/mil, 4 GNSS anchors via GEV), so mil
+# and gnss got 429s most runs and gnss stored nothing from 2026-11-19 on.
+# Space the reads out and retry a 429 after a pause.
+ADSB_SPACING_SECONDS = 3
+RATE_LIMIT_RETRIES = 2
+RATE_LIMIT_BACKOFF_SECONDS = 20
+
+
+def get_with_rate_limit_retry(url, **kwargs):
+    """requests.get that waits and retries on HTTP 429 (honouring a short
+    Retry-After), then raises like raise_for_status()."""
+    for attempt in range(RATE_LIMIT_RETRIES + 1):
+        resp = requests.get(url, **kwargs)
+        if resp.status_code != 429 or attempt == RATE_LIMIT_RETRIES:
+            resp.raise_for_status()
+            return resp
+        retry_after = resp.headers.get("Retry-After", "")
+        wait = int(retry_after) if retry_after.isdigit() else RATE_LIMIT_BACKOFF_SECONDS * (attempt + 1)
+        # Never let a long Retry-After stall the 15-min cron run.
+        time.sleep(min(wait, 60))
+
 GNSS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS gnss (
     ts INTEGER NOT NULL,
@@ -168,11 +190,25 @@ def matches_keywords(question):
     return KEYWORDS_RE.search(question or "") is not None
 
 
+def get_with_timeout_retry(url, retries=2, pause_seconds=5, **kwargs):
+    """requests.get retried on timeouts/connection errors (a slow Gamma page
+    used to abort the run). Raises the last error if every attempt fails."""
+    for attempt in range(retries + 1):
+        try:
+            resp = requests.get(url, **kwargs)
+            resp.raise_for_status()
+            return resp
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == retries:
+                raise
+            time.sleep(pause_seconds)
+
+
 def fetch_markets():
     markets = []
     seen = set()
     for page in range(PAGES):
-        response = requests.get(
+        response = get_with_timeout_retry(
             GAMMA_URL,
             params={
                 "closed": "false",
@@ -228,10 +264,20 @@ def fetch_jets_in_bbox():
     data = osiris_get("/api/flights")
 
     count = 0
+    total = 0
     for key in ("commercial_flights", "private_flights", "private_jets", "military_flights"):
         for flight in data.get(key, []):
+            total += 1
             if in_bbox(flight.get("lat"), flight.get("lng"), GULF_BBOX):
                 count += 1
+    # The Gulf box normally holds 80-110 aircraft at any hour. On 2026-11-10
+    # adsb.lol started 403ing, Osiris swallowed it, and 0 was stored as a
+    # "quiet" reading for hours. Treat 0 as a broken feed, not an empty sky,
+    # so no row is stored and scorer.py's feed-health check flags it.
+    if total == 0:
+        raise ValueError("Osiris /api/flights returned 0 aircraft in total (feed broken)")
+    if count == 0:
+        raise ValueError(f"Osiris /api/flights: 0 aircraft in Gulf bbox out of {total} (implausible; feed broken)")
     return count
 
 
@@ -336,8 +382,7 @@ def backfill_gdelt_v2(conn, days):
 
 
 def fetch_mil_jets():
-    resp = requests.get(ADSB_MIL_URL, timeout=ADSB_TIMEOUT_SECONDS, headers={"User-Agent": USER_AGENT})
-    resp.raise_for_status()
+    resp = get_with_rate_limit_retry(ADSB_MIL_URL, timeout=ADSB_TIMEOUT_SECONDS, headers={"User-Agent": USER_AGENT})
     aircraft = resp.json().get("ac") or []
     # An empty worldwide list means the feed is broken, not that the sky is
     # empty: raise so no misleading 0 row is stored (KNOWN_RISKS #2).
@@ -350,10 +395,10 @@ def fetch_mil_jets():
 def fetch_gnss_integrity():
     aircraft = {}
     for lat, lon in GEV_GNSS_ANCHORS:
-        resp = requests.get(
+        time.sleep(ADSB_SPACING_SECONDS)
+        resp = get_with_rate_limit_retry(
             f"{GEV_BASE_URL}/api/gnss-integrity", params={"lat": lat, "lon": lon}, timeout=GEV_TIMEOUT_SECONDS
         )
-        resp.raise_for_status()
         for row in resp.json().get("rows") or []:
             if in_bbox(row.get("lat"), row.get("lon"), GULF_BBOX):
                 aircraft[row.get("hex")] = bool(row.get("degraded"))
@@ -387,22 +432,28 @@ def main():
 
     ts = int(time.time())
 
-    # --- Polymarket: always attempted, never skipped because of Osiris ---
-    markets = fetch_markets()
-    rows = []
-    for market in markets:
-        question = market.get("question")
-        if not matches_keywords(question):
-            continue
-        rows.append((ts, market.get("slug"), question, extract_yes_probability(market)))
+    # --- Polymarket: best-effort like every other feed. A Gamma timeout on
+    # 2026-11-30 22:00 used to crash the whole run, so no jets/gdelt/mil/gnss
+    # were stored and (cron chains with &&) scorer.py never ran. A partial
+    # page set is not stored either: it would skew the market average. ---
+    try:
+        markets = fetch_markets()
+        rows = []
+        for market in markets:
+            question = market.get("question")
+            if not matches_keywords(question):
+                continue
+            rows.append((ts, market.get("slug"), question, extract_yes_probability(market)))
 
-    if rows:
-        conn.executemany(
-            "INSERT INTO odds (ts, slug, question, yes_probability) VALUES (?, ?, ?, ?)",
-            rows,
-        )
-    conn.commit()
-    print(f"Matched {len(rows)} market(s) out of {len(markets)} fetched.")
+        if rows:
+            conn.executemany(
+                "INSERT INTO odds (ts, slug, question, yes_probability) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+        conn.commit()
+        print(f"Matched {len(rows)} market(s) out of {len(markets)} fetched.")
+    except Exception as exc:
+        print(f"Polymarket Gamma API unavailable, skipping odds rows: {exc}")
 
     # --- Osiris flights: best-effort, log and skip on any failure ---
     try:
@@ -430,6 +481,8 @@ def main():
         print(f"GDELT 2.0 export unavailable, skipping gdelt_v2: {exc}")
 
     # --- adsb.lol military: best-effort ---
+    # Pause after Osiris's adsb.lol tile reads (see ADSB_SPACING_SECONDS).
+    time.sleep(ADSB_SPACING_SECONDS)
     try:
         gulf, total = fetch_mil_jets()
         conn.execute("INSERT INTO mil_jets (ts, gulf_count, global_count) VALUES (?, ?, ?)", (ts, gulf, total))
