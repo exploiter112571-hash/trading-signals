@@ -7,4 +7,7 @@ PIPELINE_DATA_DIR=@DATA_DIR@
 */15 * * * * @PYTHON@ @PIPELINE_DIR@/poller.py >> @PIPELINE_DIR@/poller.log 2>&1 && @PYTHON@ @PIPELINE_DIR@/scorer.py >> @PIPELINE_DIR@/scorer.log 2>&1
 5,20,35,50 * * * * @PYTHON@ @PIPELINE_DIR@/news.py >> @PIPELINE_DIR@/news.log 2>&1
 25 * * * * @PYTHON@ @PIPELINE_DIR@/stock_picks.py >> @PIPELINE_DIR@/stock_picks.log 2>&1
+# Frozen Polymarket signal (docs/SIGNAL_RULE.md): must run at 00:30 UTC.
+# Cron uses the host's local time; 08:30 is 00:30 UTC on a UTC+8 host.
+30 8 * * * @PYTHON@ @PIPELINE_DIR@/pm_daily_signal.py >> @PIPELINE_DIR@/pm_daily_signal.log 2>&1
 40 * * * * /usr/sbin/logrotate -s @HOME@/.config/logrotate/state @HOME@/.config/logrotate/pipeline.conf

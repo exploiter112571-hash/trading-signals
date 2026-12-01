@@ -1,0 +1,53 @@
+# Frozen signal rule: pm3-v1
+
+**Frozen 2026-12-01.** Every signal logged from this date on is out-of-sample.
+The git commit that adds this file is the timestamp; `pm_daily_signal.py` logs
+each day's value to `signals.db` table `pm_signal`, first computation only,
+never overwritten. Changing anything below starts a new rule version and a
+new forward record. Earlier versions' records are kept, not edited.
+
+## Rule
+
+1. **Universe.** Polymarket markets found by `research/backfill_polymarket_history.py`
+   (Gulf/Iran keywords, ≥ $50k volume, YES/NO), each signed +1 if YES means
+   escalation and −1 if YES means de-escalation; unclear, multi-option,
+   leadership and price markets are excluded (`classify()`).
+2. **Index.** Each day, using CLOB daily prices stamped 00:00 UTC: the
+   √volume-weighted average 1-day change in YES price × direction over markets
+   with both prices in [0.02, 0.98] and more than 2 days before their end
+   date; at least 3 active markets (`research/pm_signal.py: build_index`).
+   The 00:00 UTC point on date D is the signal for US trading day D−1.
+   When the CLOB daily series skips a day (3.6% of steps historically), the
+   live job rebuilds that open market's 00:00 price from the hourly series:
+   the newest point from 3 h before midnight to 15 min after
+   (`pm_daily_signal.py: fill_daily_gaps_from_hourly`). The backtest had
+   no such fill and simply skipped those days.
+3. **Signal.** `pm3_z`: the 3-day sum of the index, z-scored against the
+   prior 60 days.
+4. **Trade.** If `pm3_z ≥ 1.5`: long BNO and long XLE at the next US close,
+   exit after 5 trading days. No new entry while a position is open.
+
+## Evidence at freezing (backtest, not a track record)
+
+From `research/PM_SIGNAL_RESULTS.md` (2024-09 to 2026-11, 1,044 markets),
+costs 5 bp per side. Parameters were picked on the first half and checked on
+the second:
+
+| | In-sample (2024-09 – 2025-11) | Out-of-sample (2025-11 – 2026-11) |
+|---|---|---|
+| Long BNO, trades | 7, avg +4.4% net | 7, avg +4.7% net, 6 of 7 positive |
+| Random-entry avg, same hold | — | +1.4% |
+| Long XLE | 7, avg +1.7% | 7, avg +2.3%, 6 of 7 positive |
+
+Nearby settings (z ≥ 1.0–2.5, holds 3–10 days) were also positive out of
+sample. Limits: ~15 trades a year, so p ≈ 0.09–0.11 against random entry,
+not significant; gains are concentrated in a few large escalations (entries
+on 2024-09-30, 2025-06-12 and 2026-03-05); the out-of-sample year was a strong
+oil rally (BNO +105%). The forward record is what will settle it.
+
+## Evaluating the forward record
+
+For every fired signal: BNO and XLE return from the close after the signal
+day to 5 trading days later, minus 10 bp round trip, compared with the
+random-entry average over the same period. Report all fired signals: none
+may be dropped.
