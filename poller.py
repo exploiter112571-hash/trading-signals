@@ -128,6 +128,10 @@ USER_AGENT = "trading-signals-pipeline/1.0"
 GEV_BASE_URL = "http://localhost:4173"
 GEV_TIMEOUT_SECONDS = 30
 GEV_GNSS_ANCHORS = [(24, 51), (28, 51), (24, 56), (28, 56)]
+# After any failed upstream read GEV answers 502 for every anchor for 15 s
+# (FAILURE_COOLDOWN_MS in gods-eye-view/server/providers/gnssIntegrity.js).
+GEV_FAILURE_COOLDOWN_SECONDS = 16
+GEV_502_RETRIES_PER_RUN = 3  # bounds the extra wait to ~1-2 min per run
 
 # adsb.lol rate-limits bursts. Each run used to fire ~9 adsb.lol reads within
 # seconds (4 Osiris tiles + retry, /v2/mil, 4 GNSS anchors via GEV), so mil
@@ -394,11 +398,23 @@ def fetch_mil_jets():
 
 def fetch_gnss_integrity():
     aircraft = {}
+    retries_left = GEV_502_RETRIES_PER_RUN
     for lat, lon in GEV_GNSS_ANCHORS:
         time.sleep(ADSB_SPACING_SECONDS)
-        resp = get_with_rate_limit_retry(
-            f"{GEV_BASE_URL}/api/gnss-integrity", params={"lat": lat, "lon": lon}, timeout=GEV_TIMEOUT_SECONDS
-        )
+        while True:
+            try:
+                resp = get_with_rate_limit_retry(
+                    f"{GEV_BASE_URL}/api/gnss-integrity", params={"lat": lat, "lon": lon}, timeout=GEV_TIMEOUT_SECONDS
+                )
+                break
+            except requests.HTTPError as exc:
+                # One slow adsb.lol read puts GEV into a shared cooldown that
+                # 502s every anchor; wait it out and retry instead of losing
+                # the whole run's gnss row.
+                if exc.response is None or exc.response.status_code != 502 or retries_left == 0:
+                    raise
+                retries_left -= 1
+                time.sleep(GEV_FAILURE_COOLDOWN_SECONDS)
         for row in resp.json().get("rows") or []:
             if in_bbox(row.get("lat"), row.get("lon"), GULF_BBOX):
                 aircraft[row.get("hex")] = bool(row.get("degraded"))

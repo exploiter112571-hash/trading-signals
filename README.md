@@ -91,7 +91,7 @@ Multi-year validation of the score components that have history, kept apart from
 
 - **`backfill_polymarket_history.py`** / **`pm_signal.py`** — the same test for Polymarket: 2,250 Gulf/Iran markets since 2024, each signed by whether YES means escalation or de-escalation, turned into a daily index and backtested as a strategy (tuned in-sample, judged out-of-sample, with costs and a random-entry baseline). Results: `research/PM_SIGNAL_RESULTS.md`; summary: `research/FINDINGS.md`.
 
-The 3-day Polymarket index is frozen as the rule **pm3-v1** ([docs/SIGNAL_RULE.md](docs/SIGNAL_RULE.md)). **`pm_daily_signal.py`** (daily, 00:30 UTC) refreshes the markets, logs each day's signal to `signals.db` `pm_signal` (first computation only, never overwritten) and sends a Telegram message when it fires. It never places orders. The jets component still has only weeks of history.
+The 3-day Polymarket index is frozen as the rule **pm3-v1** ([docs/SIGNAL_RULE.md](docs/SIGNAL_RULE.md)). **`pm_daily_signal.py`** (once per UTC day; cron calls it hourly so a sleeping PC catches up, and days missed entirely are logged late) refreshes the markets, logs each day's signal to `signals.db` `pm_signal` (first computation only, never overwritten) and sends a Telegram message when it fires. It never places orders. The jets component still has only weeks of history.
 
 ## data/ — CSV snapshot of collected data
 
@@ -113,7 +113,7 @@ Templates for the configuration that lives outside the repo, so the whole setup 
 
 ```bash
 git clone https://github.com/exploiter112571-hash/trading-signals.git && cd trading-signals
-python3 -m venv ~/.venv && ~/.venv/bin/pip install requests yfinance
+python3 -m venv ~/.venv && ~/.venv/bin/pip install -r requirements.txt
 python3 import_data.py                 # seed signals.db from the data/ snapshot
 ~/.venv/bin/python poller.py --backfill-gdelt 7
 cp .env.example .env                   # optional: Telegram bot token + channel

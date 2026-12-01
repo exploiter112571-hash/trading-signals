@@ -2,7 +2,9 @@
 """Daily Polymarket escalation signal -- the frozen rule from
 docs/SIGNAL_RULE.md, run forward to build a dated, out-of-sample record.
 
-Once a day after 00:00 UTC (cron 00:30 UTC):
+Once a day after 00:00 UTC (cron calls it at :30 every hour; only the
+first run of each UTC day does anything, so a PC asleep at 00:30 UTC
+catches up when it wakes, and days missed entirely are logged late):
   1. refresh Polymarket Gulf/Iran markets and their daily prices
      (research/backfill_polymarket_history.py: finds new markets, refetches
      open ones; resolved ones are already stored),
@@ -36,6 +38,7 @@ RULE_VERSION = "pm3-v1"
 RULE_Z = 1.5
 RULE_HOLD_DAYS = 5
 RULE_TRADES = "long BNO (Brent ETF) and long XLE"
+MAX_CATCHUP_DAYS = 7  # how far back a late run fills days the PC missed
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pm_signal (
@@ -93,7 +96,20 @@ def fill_daily_gaps_from_hourly():
     print(f"filled {added} missing daily point(s) from hourly data ({len(tokens)} open markets)")
 
 
+def already_ran_today():
+    """Cron calls this every hour so a PC that was asleep at 00:30 UTC still
+    gets the day's run once it wakes; only the first run per UTC day works."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(SCHEMA)
+    last = conn.execute("SELECT MAX(computed_at) FROM pm_signal").fetchone()[0]
+    conn.close()
+    today = datetime.now(timezone.utc).date()
+    return last is not None and datetime.fromtimestamp(last, timezone.utc).date() == today
+
+
 def main():
+    if already_ran_today() and "--force" not in sys.argv:
+        return
     print(f"--- {datetime.now().isoformat(timespec='seconds')}", flush=True)
     backfill.main()
     fill_daily_gaps_from_hourly()
@@ -101,27 +117,43 @@ def main():
     if idx.empty:
         print("no usable index day; nothing logged")
         return
-    day = idx.index[-1]
-    row = idx.iloc[-1]
-    fired = int(row.pm3_z >= RULE_Z)
 
     conn = sqlite3.connect(DB_PATH)
     conn.execute(SCHEMA)
-    # INSERT OR IGNORE: the first computation of a day is the record; a
-    # later re-run (e.g. after late price corrections) cannot rewrite it.
-    cur = conn.execute(
-        "INSERT OR IGNORE INTO pm_signal VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (day.strftime("%Y-%m-%d"), int(datetime.now(timezone.utc).timestamp()), RULE_VERSION,
-         float(row.pm_raw), float(row.pm3_z), int(row.n_active), fired),
-    )
+    last_logged = conn.execute("SELECT MAX(signal_day) FROM pm_signal").fetchone()[0]
+    # Log the newest day plus any day missed while the PC was off (up to
+    # MAX_CATCHUP_DAYS back), so the forward record has no silent holes.
+    # computed_at shows which rows were written late.
+    pending = idx.iloc[-MAX_CATCHUP_DAYS:]
+    if last_logged:
+        pending = pending[pending.index > last_logged]
+    if pending.empty:
+        pending = idx.iloc[-1:]
+    now = int(datetime.now(timezone.utc).timestamp())
+    newest = idx.index[-1]
+    fired_new = []
+    for day, row in pending.iterrows():
+        fired = int(row.pm3_z >= RULE_Z)
+        # INSERT OR IGNORE: the first computation of a day is the record; a
+        # later re-run (e.g. after late price corrections) cannot rewrite it.
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO pm_signal VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (day.strftime("%Y-%m-%d"), now, RULE_VERSION,
+             float(row.pm_raw), float(row.pm3_z), int(row.n_active), fired),
+        )
+        new = cur.rowcount == 1
+        late = new and day != newest
+        print(f"signal day {day:%Y-%m-%d}: pm3_z={row.pm3_z:.2f} pm_raw={row.pm_raw:+.4f} "
+              f"n_active={int(row.n_active)} fired={fired} "
+              f"({'logged late (missed run)' if late else 'logged' if new else 'already logged, unchanged'})")
+        if fired and new:
+            fired_new.append((day, row, late))
     conn.commit()
     conn.close()
-    new = cur.rowcount == 1
-    print(f"signal day {day:%Y-%m-%d}: pm3_z={row.pm3_z:.2f} pm_raw={row.pm_raw:+.4f} "
-          f"n_active={int(row.n_active)} fired={fired} ({'logged' if new else 'already logged, unchanged'})")
 
-    if fired and new:
-        text = (f"Gulf escalation signal FIRED ({RULE_VERSION})\n"
+    for day, row, late in fired_new:
+        text = (f"Gulf escalation signal FIRED ({RULE_VERSION})"
+                f"{' -- LATE: the PC missed this day' if late else ''}\n"
                 f"Signal day {day:%Y-%m-%d}: 3-day Polymarket escalation z = {row.pm3_z:.2f} "
                 f"(threshold {RULE_Z}), {int(row.n_active)} active markets.\n"
                 f"Rule: {RULE_TRADES} at the next US close, hold {RULE_HOLD_DAYS} trading days.\n"
