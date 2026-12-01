@@ -89,7 +89,9 @@ Multi-year validation of the score components that have history, kept apart from
 - **`backfill_gdelt_daily.py`** — downloads GDELT 1.0 daily event files (2018 onwards by default) and stores daily Gulf/Hormuz event, material-conflict and violence counts, plus the worldwide total for normalisation, in `research/research.db` (gitignored). Uses the same Gulf definition as `poller.py`. Resumable; ~3 GB/year downloaded and discarded.
 - **`validate_signal.py`** — tests the GDELT component (as scored live, and as a 30-day z-score) and GDELT+VIX against forward returns and move sizes of Brent, XLE, FRO and JETS, and OVX changes, with no lookahead (day-t signal vs returns from close t+1). Includes a spike-day comparison and an event study of 16 Gulf escalations from 2019 to 2025. Writes `research/VALIDATION_RESULTS.md`.
 
-The Polymarket and jets components (60 of the 100 points) have only weeks of history and are not covered yet.
+- **`backfill_polymarket_history.py`** / **`pm_signal.py`** — the same test for Polymarket: 2,250 Gulf/Iran markets since 2024, each signed by whether YES means escalation or de-escalation, turned into a daily index and backtested as a strategy (tuned in-sample, judged out-of-sample, with costs and a random-entry baseline). Results: `research/PM_SIGNAL_RESULTS.md`; summary: `research/FINDINGS.md`.
+
+The 3-day Polymarket index is frozen as the rule **pm3-v1** ([docs/SIGNAL_RULE.md](docs/SIGNAL_RULE.md)). **`pm_daily_signal.py`** (daily, 00:30 UTC) refreshes the markets, logs each day's signal to `signals.db` `pm_signal` (first computation only, never overwritten) and sends a Telegram message when it fires. It never places orders. The jets component still has only weeks of history.
 
 ## data/ — CSV snapshot of collected data
 

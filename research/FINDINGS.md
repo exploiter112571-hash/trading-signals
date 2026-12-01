@@ -43,3 +43,17 @@ edge. Next steps to test them:
 Until one of those shows a forecasting edge after costs, the honest product
 is a **real-time Gulf risk monitor / event detector** (dashboard + alerts),
 not a trading signal.
+
+## Update 2026-12-01: the Polymarket component
+
+Tested in `pm_signal.py` (`PM_SIGNAL_RESULTS.md`): 2,250 Gulf/Iran markets
+since 2024, 1,044 signed by direction (576 escalation, 468 de-escalation).
+
+- The 1-day signed index (`pm_z`) does not forecast reliably.
+- The 3-day index (`pm3_z`) does, modestly: long Brent (BNO) for 5 days after
+  pm3_z ≥ 1.5 averaged +4.7% net per trade out-of-sample (6 of 7 winners) vs
+  +1.4% for random entry; XLE and FRO were similar. Every nearby setting was
+  positive out-of-sample. p ≈ 0.06–0.11 vs random entry, so it is promising,
+  not proven, and gains come mainly from catching a few big escalations.
+- The rule is frozen as **pm3-v1** (`docs/SIGNAL_RULE.md`) and run forward
+  daily by `pm_daily_signal.py`, building a dated out-of-sample record.
