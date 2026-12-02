@@ -51,3 +51,7 @@ For every fired signal: BNO and XLE return from the close after the signal
 day to 5 trading days later, minus 10 bp round trip, compared with the
 random-entry average over the same period. Report all fired signals: none
 may be dropped.
+
+`python3 track_record.py` does this and adds record coverage (days logged on
+time, late, or missing). It writes `track_record.md`, which stays local and
+untracked like `signals.db`. Its trade logic is tested in `tests/`.

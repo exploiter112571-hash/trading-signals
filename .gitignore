@@ -6,3 +6,4 @@ __pycache__/
 *.db-wal
 .env
 deploy/build/
+track_record.md
