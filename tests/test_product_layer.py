@@ -198,3 +198,8 @@ def test_collapse_series_keeps_first_and_counts_rest():
     assert [m["date"] for m in out] == ["2026-12-07", "2026-12-16"]  # by series volume: 400 then 50
     assert "1 more in this series through 2026-12-12" in out[0]["detail"]
     assert "escalation" in out[1]["detail"]
+
+
+def test_factcheck_ignores_month_name_dates():
+    r = factcheck.check("The gap ran from Nov 26 to 30 November 2026, and Dec 3rd.", "{}")
+    assert r["unverified"] == []

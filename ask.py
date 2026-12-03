@@ -9,8 +9,10 @@ picks, biggest prediction-market moves, recent headlines, the Gulf-risk lens
 portfolio.csv exists. Claude gets no web access: if the data doesn't cover
 the question, it has to say so.
 
-Credentials: the Anthropic SDK's usual chain (ANTHROPIC_API_KEY, or an
-`ant auth login` profile), or ANTHROPIC_API_KEY in this repo's .env.
+Backend (CLAUDE_BACKEND): "auto" (default) runs Claude Code headless
+(`claude -p`, no tools) on the logged-in Claude subscription and falls back
+to the Anthropic API if that fails; "cli" or "api" forces one. The API uses
+the SDK's usual credentials or ANTHROPIC_API_KEY in this repo's .env.
 
     python ask.py "why is the score 29 when tankers are hitting mines?"
     python ask.py "how exposed is DAL to a Hormuz closure?"
@@ -31,6 +33,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 DB_PATH = os.environ.get("SIGNALS_DB", str(HERE / "signals.db"))
 MODEL = os.environ.get("ASK_MODEL", "claude-opus-5-5")
+BACKEND = os.environ.get("CLAUDE_BACKEND", "auto")  # auto | cli | api
+CLI_TIMEOUT = int(os.environ.get("CLAUDE_CLI_TIMEOUT", "600"))
 MAX_TICKERS = 6
 NEWS_HOURS = 72
 
@@ -99,7 +103,7 @@ def build_context(question, extra_tickers=(), use_portfolio=True, portfolio_ibkr
         }
     s = d["score"]
     S["week"] = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in s.items() if k not in ("gaps", "max_ts")}
-    S["coverage"] = {"hours_without_score_last_7d": round(s["gap_hours"], 1),
+    S["coverage"] = {"window_hours": 168, "hours_without_score_last_7d": round(s["gap_hours"], 1),
                      "gaps": [f"{t(a)} to {t(b)}" for a, b in s["gaps"]],
                      "why": "the pipeline runs on a laptop; nothing is collected while it sleeps"}
     r = d["record"]
@@ -160,10 +164,67 @@ def load_api_key():
             return
 
 
+def claude_binary():
+    import shutil
+    found = shutil.which("claude")  # cron's PATH lacks ~/.local/bin
+    alt = Path.home() / ".local" / "bin" / "claude"
+    return found or (str(alt) if alt.exists() else None)
+
+
+def call_claude_cli(system, user_text, json_schema=None):
+    """Claude Code headless on the subscription login: no tools, no MCP
+    servers, no saved session, run from an empty directory so no project
+    CLAUDE.md is read. API-key variables are removed from its environment,
+    otherwise Claude Code would bill the API account instead."""
+    import subprocess
+    import tempfile
+    exe = claude_binary()
+    if not exe:
+        raise RuntimeError("Claude Code (`claude`) is not installed")
+    cmd = [exe, "-p", "--tools", "", "--system-prompt", system, "--no-session-persistence",
+           "--output-format", "json", "--strict-mcp-config", "--model", MODEL, "--effort", "medium"]
+    if json_schema:
+        cmd += ["--json-schema", json.dumps(json_schema)]
+    env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+    with tempfile.TemporaryDirectory(prefix="pipeline-claude-") as cwd:
+        try:
+            p = subprocess.run(cmd, input=user_text, capture_output=True, text=True,
+                               timeout=CLI_TIMEOUT, cwd=cwd, env=env)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"Claude Code timed out after {CLI_TIMEOUT} s")
+    try:
+        out = json.loads(p.stdout)
+    except ValueError:
+        tail = (p.stderr or p.stdout).strip().splitlines()[-1:] or ["no output"]
+        raise RuntimeError(f"Claude Code failed (exit {p.returncode}): {tail[0][:300]}")
+    if out.get("is_error") or out.get("subtype") != "success":
+        raise RuntimeError(f"Claude Code: {str(out.get('result') or out.get('subtype'))[:300]}")
+    if json_schema:
+        if out.get("structured_output") is None:
+            raise RuntimeError("Claude Code returned no structured output")
+        return json.dumps(out["structured_output"])
+    return (out.get("result") or "").strip()
+
+
 def call_claude(system, user_text, max_tokens=16000, json_schema=None):
-    """One grounded request. Returns the answer text (JSON text when
-    json_schema is given: structured output); raises RuntimeError with a
-    plain message on any failure (credentials, credit, network, refusal)."""
+    """One grounded request through the configured backend (see BACKEND).
+    Returns the answer text (JSON text when json_schema is given); raises
+    RuntimeError with a plain message if every backend fails."""
+    if BACKEND in ("auto", "cli"):
+        try:
+            return call_claude_cli(system, user_text, json_schema)
+        except RuntimeError as cli_err:
+            if BACKEND == "cli":
+                raise
+            try:
+                return call_claude_api(system, user_text, max_tokens, json_schema)
+            except RuntimeError as api_err:
+                raise RuntimeError(f"{cli_err}; API fallback: {api_err}")
+    return call_claude_api(system, user_text, max_tokens, json_schema)
+
+
+def call_claude_api(system, user_text, max_tokens=16000, json_schema=None):
+    """Anthropic API via the SDK (needs API credit)."""
     import anthropic
     load_api_key()
     try:

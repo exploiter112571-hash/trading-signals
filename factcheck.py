@@ -17,7 +17,9 @@ import re
 # A number, optionally signed, with thousands separators, decimals, and a
 # trailing % or "pt"/"bp". Dates and times are stripped before matching.
 NUM = re.compile(r"(?<![\w.])([-+−]?\$?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[-+−]?\$?\d+(?:\.\d+)?)(\s?%|\s?pts?\b|\s?bp\b)?")
-DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?(?:\s?UTC)?\b|\b\d{1,2}:\d{2}\b")
+_MON = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?"
+DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?(?:\s?UTC)?\b|\b\d{1,2}:\d{2}\b"
+                  rf"|\b{_MON}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?\b|\b\d{{1,2}}(?:st|nd|rd|th)?\s+{_MON}(?:\s+\d{{4}})?\b")
 CITATION = re.compile(r"\[[a-z_]+\]")
 YEAR = re.compile(r"^(19|20)\d{2}$")
 SMALL_INT_MAX = 10  # counts like "3 days", "5 trading days" are too common to police
