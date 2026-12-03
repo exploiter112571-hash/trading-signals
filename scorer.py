@@ -360,6 +360,7 @@ def main():
     conn.execute(SCHEMA)
 
     now_ts = int(time.time())
+    prev = conn.execute("SELECT score FROM signals ORDER BY ts DESC LIMIT 1").fetchone()
 
     market_component = compute_market_delta_component(conn, now_ts)
     jets_component = compute_vs_baseline_component(
@@ -426,6 +427,12 @@ def main():
             print("Score >= threshold, Telegram alert sent.")
         else:
             print("Score >= threshold, but Telegram alert was NOT sent (see above).")
+        if prev is None or prev[0] < ALERT_THRESHOLD:
+            # Crossed the line: a plain-English explanation follows in the
+            # background (explain.py; cooldown and failures handled there).
+            from explain import spawn
+            spawn("score")
+            print("Crossed the threshold: explanation started in the background (explain.log).")
 
 
 if __name__ == "__main__":

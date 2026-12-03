@@ -1,0 +1,12 @@
+{
+  "_comment": "Hand-maintained dates that no free feed provides (OPEC+, central banks, deadlines). upcoming.py merges these with computed and fetched dates. Fields: date (YYYY-MM-DD), title, kind, optional time_utc (HH:MM), detail, source.",
+  "events": [
+    {
+      "date": "2027-06-06",
+      "kind": "opec",
+      "title": "OPEC+ ministerial meeting (43rd ONOMM)",
+      "detail": "Next full ministerial; the 29 Nov 2026 meeting deferred decisions on post-2026 output. JMMC meets roughly every two months, next date not yet announced.",
+      "source": "https://tass.com/economy/2051267"
+    }
+  ]
+}

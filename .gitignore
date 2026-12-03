@@ -7,3 +7,5 @@ __pycache__/
 .env
 deploy/build/
 track_record.md
+briefs/
+portfolio.csv

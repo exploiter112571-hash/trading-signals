@@ -11,4 +11,7 @@ PIPELINE_DATA_DIR=@DATA_DIR@
 # Called hourly so a PC asleep at 00:30 UTC catches up on wake; the script
 # exits at once if it already ran this UTC day (works in any host timezone).
 30 * * * * @PYTHON@ @PIPELINE_DIR@/pm_daily_signal.py >> @PIPELINE_DIR@/pm_daily_signal.log 2>&1
+# Weekly brief: builds once per ISO week, first run from Monday 08:00 local
+# (hourly so a sleeping PC catches up on wake); sends a summary to Telegram.
+55 * * * * @PYTHON@ @PIPELINE_DIR@/brief.py >> @PIPELINE_DIR@/brief.log 2>&1
 40 * * * * /usr/sbin/logrotate -s @HOME@/.config/logrotate/state @HOME@/.config/logrotate/pipeline.conf

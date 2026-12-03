@@ -25,7 +25,21 @@ Monitor-and-alert pipeline for Gulf/Hormuz geopolitical risk. **This does not pl
   - *exposed* names (JETS, DAL, UAL, CCL, RCL) → `AVOID` while risk is elevated or rising, `HEDGE-WATCH` if also below the 50-day SMA
   - everything else `NEUTRAL`. Each run is written to `stock_picks` with a one-line rationale; edit `UNIVERSE` to change the watchlist.
 
-- **`dashboard/`** — read-only web UI (standard library only) on `127.0.0.1:8050`: score and components, score history with the alert line, stock picks, Polymarket odds with 24h change, news, and data freshness. Works on a phone; reach it remotely through Tailscale, see [docs/PHONE_ACCESS.md](docs/PHONE_ACCESS.md).
+- **`dashboard/`** — web UI (standard library only) on `127.0.0.1:8050`: score and components, score history with the alert line, stock picks, Polymarket odds with 24h change, news, data freshness, plus the product-layer cards below (forward record, weekly brief, Gulf-risk lens, portfolio exposure, Ask). Works on a phone; reach it remotely through Tailscale, see [docs/PHONE_ACCESS.md](docs/PHONE_ACCESS.md).
+
+## Product layer: brief, lens, exposure, ask
+
+Built around the frozen signal, not into it: nothing here changes `pm3-v1` or its forward record.
+
+- **`brief.py`** — weekly brief. Cron runs it hourly; once per ISO week (first run from Monday 08:00 local) it writes `briefs/brief-<week>.md` (gitignored) and sends a short version to Telegram. It covers score level and range, time above the alert line, the `pm3-v1` record (every logged day), stock-pick changes, the biggest prediction-market moves, deduplicated top headlines, portfolio exposure, and **data coverage**: the hours with no score because the PC was off. `--force --no-send --stdout` to preview.
+- **`lens.py TICKER ...`** — the Gulf-risk lens for any ticker: same-day return per 1σ move of the Polymarket escalation index (with t-stat), Brent beta, and what the ticker did in the 5 days after past `pm3_z ≥ 1.5` signals compared with any 5-day window. Uses `research/research.db` and yfinance; cached 24 h in `signals.db` `lens_cache`. In-sample, a handful of events: a description, not a forecast.
+- **`portfolio.py`** — applies the lens to holdings from `portfolio.csv` (`ticker,shares`, gitignored) or `--ibkr` (IB Gateway paper positions, read-only; LSE/Euronext symbols mapped to Yahoo and converted to USD). Reports the book's move per 1σ escalation day, its Brent beta and the biggest drivers.
+- **`ask.py "question"`** — answers questions about the pipeline's own data with Claude (`claude-opus-5-5`). The context is built locally (score, components, coverage, forward record, picks, markets, headlines, lens for tickers named in the question, portfolio). The prompt tells the model to use only that data and cite the section for every figure; it has no web access. Needs `ANTHROPIC_API_KEY` (environment or this repo's `.env`) or an `ant auth login` profile. `--context-only` shows exactly what would be sent. In the dashboard, Ask is capped at 20 questions an hour (`ASK_PER_HOUR`).
+- **`factcheck.py`** — after every Claude answer (Ask, alert explanations), checks in code that each figure in it appears in the data it was given, allowing unit changes (0.073 → 7.3%) and rounding, and appends "all N figures found" or lists the ones that weren't. Compares magnitudes, so it won't catch a flipped sign; it catches invented and mistyped numbers.
+- **`explain.py`** — alerts that explain themselves. When the score crosses 60 from below (`scorer.py`) or `pm3-v1` fires for a new day (`pm_daily_signal.py`), a background job sends a follow-up Telegram message: what triggered it, which components and markets moved, the likely headlines, and what the lens and your IBKR paper positions (`EXPLAIN_IBKR=1`, default) suggest, with the fact-check note. The alert itself never waits for it. One explanation per crossing within 6 h and per signal day (`alert_explain` table); if Claude is unavailable it says so in one line. `explain.py score --dry-run` to preview.
+- **`filings.py TICKER ...`** — Gulf exposure from the latest annual report (10-K / 20-F / 40-F) on SEC EDGAR: keeps the passages about the Gulf, Iran, shipping routes, fuel and oil prices, and has Claude classify exposure (none/low/medium/high), direction (escalation helps / hurts / mixed) and the channels, each with a verbatim quote that is then checked against the report in code. Cached per filing (`filing_exposure`), so one API call per company per annual report; Ask and the explanations use cached results. SEC requires a contact in the request: set `SEC_USER_AGENT="Your Name your@email"` in `.env`. Dashboard: "annual report" button in the lens card.
+- **`upcoming.py`** — "coming up" calendar for the next 14 days: EIA weekly petroleum report and Baker Hughes rig count (usual slots, in UTC), end dates of the tracked Polymarket markets (dated series like "ceasefire continues through December N" folded into one line), watchlist earnings from Yahoo (cached daily), and hand-maintained dates in **`events.json`** (OPEC+ meetings and anything else; edit it). Shown in the brief, the dashboard and the Ask context.
+- **Installable app** — the dashboard is a PWA (`dashboard/manifest.webmanifest`, `sw.js`, `icons/`): open the Tailscale HTTPS address on the phone and choose "Add to Home Screen" / "Install app". It opens full screen with its own icon; offline it shows the last loaded score, calendar and brief, marked as offline. Ask, lens, filings and exposure always need the connection.
 
 ## Data
 
@@ -41,6 +55,7 @@ Requires a `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHANNEL` in a `.env` file (path co
 */15 * * * * python3 poller.py >> poller.log 2>&1 && python3 scorer.py >> scorer.log 2>&1
 5,20,35,50 * * * * python3 news.py >> news.log 2>&1
 25 * * * * python3 stock_picks.py >> stock_picks.log 2>&1
+55 * * * * python3 brief.py >> brief.log 2>&1
 ```
 
 ## ibkr/ — paper trading execution (manual, not automated)

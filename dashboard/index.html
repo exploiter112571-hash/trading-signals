@@ -6,6 +6,12 @@
 <meta name="theme-color" content="#f9f9f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0d0d0d" media="(prefers-color-scheme: dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Gulf Risk">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <title>Gulf Risk Monitor</title>
 <style>
 :root {
@@ -80,6 +86,17 @@ td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space:
 .fresh { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink-3); }
 .err { color: var(--critical); font-weight: 600; }
 .disclaimer { font-size: 12px; color: var(--ink-3); margin-top: 8px; }
+.ask-row { display: flex; gap: 8px; }
+.ask-row input { flex: 1; min-width: 0; font: inherit; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--page); color: var(--ink); }
+.btn { font: inherit; font-size: 14px; font-weight: 600; padding: 8px 14px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--chip-bg); color: var(--ink); min-height: 38px; }
+.btn:disabled { opacity: .5; cursor: default; }
+.answer { white-space: pre-wrap; margin-top: 10px; font-size: 14px; }
+.brief { white-space: pre-wrap; font-size: 13px; max-height: 420px; overflow: auto; margin: 8px 0 0;
+  background: var(--page); border: 1px solid var(--grid); border-radius: 8px; padding: 10px; }
+.pos { color: var(--good); } .neg { color: var(--critical); }
+.kv { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 14px; margin-bottom: 8px; }
 </style>
 </head>
 <body>
@@ -131,6 +148,55 @@ td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space:
   </section>
 
   <section class="card">
+    <h2>Coming up · 14 days</h2>
+    <table><tbody id="upcoming"><tr><td class="muted">loading…</td></tr></tbody></table>
+    <p class="disclaimer">EIA and rig-count slots are the usual times and move around US holidays. Polymarket dates are when tracked markets resolve. Add your own dates to events.json.</p>
+  </section>
+
+  <section class="card">
+    <h2>Ask your data</h2>
+    <form class="ask-row" id="ask-form">
+      <input id="ask-q" maxlength="500" placeholder="e.g. Why did the score jump today? How exposed is DAL?" autocomplete="off">
+      <button class="btn" id="ask-btn">Ask</button>
+    </form>
+    <div class="answer" id="ask-a"></div>
+    <p class="disclaimer">Answered by Claude from this pipeline's data only, with sources in [brackets]; every figure is then checked against that data in code. Each question is an API call.</p>
+  </section>
+
+  <div class="grid two">
+    <section class="card">
+      <h2>Gulf-risk lens</h2>
+      <form class="ask-row" id="lens-form">
+        <input id="lens-t" placeholder="Tickers, e.g. DAL, XOM, FRO" autocomplete="off">
+        <button class="btn">Look up</button>
+      </form>
+      <table style="margin-top:8px"><thead><tr><th>Ticker</th><th class="n">Esc β</th><th class="n">Brent β</th><th class="n">After signals</th></tr></thead>
+      <tbody id="lens"></tbody></table>
+      <div id="filing" class="answer"></div>
+      <p class="disclaimer">Esc β: same-day move per 1σ escalation day. After signals: average 5-day return after past pm3_z ≥ 1.5 days vs any 5-day window. In-sample, few events; not a forecast.</p>
+    </section>
+    <section class="card">
+      <div class="chart-head"><h2>Portfolio exposure</h2>
+        <div class="tabs" role="group" aria-label="Holdings source"><button data-src="0" aria-pressed="true">CSV</button><button data-src="1">IBKR</button></div></div>
+      <div id="expo" class="muted">loading…</div>
+    </section>
+  </div>
+
+  <div class="grid two" style="margin-top:14px">
+    <section class="card">
+      <h2>Forward record · pm3-v1</h2>
+      <div class="kv" id="rec-kv"></div>
+      <table><thead><tr><th>Signal day</th><th class="n">pm3_z</th><th>Status</th></tr></thead><tbody id="rec"></tbody></table>
+      <p class="disclaimer">Frozen 2026-12-01; fires at pm3_z ≥ 1.5 (long BNO + XLE, 5 days). Every logged day is shown.</p>
+    </section>
+    <section class="card">
+      <h2>Weekly brief</h2>
+      <div class="muted" id="brief-name"></div>
+      <pre class="brief" id="brief"></pre>
+    </section>
+  </div>
+
+  <section class="card" style="margin-top:14px">
     <h2>Data freshness</h2>
     <div class="fresh" id="fresh"></div>
   </section>
@@ -254,24 +320,121 @@ function renderFresh(d) {
   }).join("");
 }
 
+const usd = v => v == null ? "–" : (v < 0 ? "-$" : "$") + Math.abs(v).toLocaleString(undefined, {maximumFractionDigits: 0});
+const sgn = (v, d = 2) => v == null || !isFinite(v) ? "–" : (v >= 0 ? "+" : "") + v.toFixed(d);
+const cls = v => v == null ? "" : v >= 0 ? "pos" : "neg";
+
+function renderRecord(d) {
+  const r = d.record || [];
+  const fired = r.filter(x => x.fired).length, maxz = Math.max(...r.map(x => x.pm3_z ?? -Infinity));
+  $("rec-kv").innerHTML = `<span><b>${r.length}</b> days logged</span><span><b>${fired}</b> fired</span>` +
+    (r.length ? `<span>max pm3_z <b>${maxz.toFixed(2)}</b> / 1.5</span>` : "");
+  $("rec").innerHTML = r.length ? r.slice(-10).reverse().map(x => {
+    const late = x.computed_at - (Date.parse(x.signal_day + "T00:00:00Z") / 1000 + 86400) > 86400;
+    return `<tr><td>${esc(x.signal_day)}</td><td class="n">${sgn(x.pm3_z)}</td><td>${x.fired ? '<span class="chip long">FIRED</span>' : '<span class="sub">no signal</span>'}${late ? ' <span class="sub">(late)</span>' : ""}</td></tr>`;
+  }).join("") : `<tr><td colspan="3" class="muted">No days logged yet.</td></tr>`;
+}
+
+async function loadUpcoming() {
+  const KIND = {opec: "OPEC+", market: "Market", earnings: "Earnings", data: "Data"};
+  try {
+    const j = await (await fetch("api/upcoming")).json();
+    if (j.error) throw new Error(j.error);
+    const row = e => `<tr><td style="white-space:nowrap">${new Date(e.date + "T12:00:00Z").toLocaleDateString([], {weekday: "short", day: "numeric", month: "short"})}${e.time_utc ? `<div class="sub">${esc(e.time_utc)} UTC</div>` : ""}</td>
+      <td><span class="chip">${KIND[e.kind] || esc(e.kind)}</span></td><td>${esc(e.title)}${e.detail ? `<div class="sub">${esc(e.detail)}</div>` : ""}</td></tr>`;
+    $("upcoming").innerHTML = (j.events.map(row).join("") || `<tr><td class="muted">Nothing in the next 14 days.</td></tr>`) +
+      (j.later ? `<tr><td colspan="3" class="sub">Later: ${esc(j.later.date)} · ${esc(j.later.title)}</td></tr>` : "");
+  } catch (e) { $("upcoming").innerHTML = `<tr><td class="err">${esc(e.message)}</td></tr>`; }
+}
+
+async function loadBrief() {
+  try {
+    const b = await (await fetch("api/brief", {cache: "no-store"})).json();
+    $("brief-name").textContent = b.name ? b.name : "No brief yet: the first one is built Monday 08:00 (or run brief.py --force).";
+    $("brief").textContent = b.text || "";
+    $("brief").style.display = b.text ? "block" : "none";
+  } catch (e) { $("brief-name").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+async function loadLens(q) {
+  $("lens").innerHTML = `<tr><td colspan="4" class="muted">looking up…</td></tr>`;
+  try {
+    const j = await (await fetch("api/lens?t=" + encodeURIComponent(q))).json();
+    if (j.error) throw new Error(j.error);
+    $("lens").innerHTML = j.results.map(r => !r.ok ? `<tr><td><b>${esc(r.ticker)}</b></td><td colspan="3" class="sub">${esc(r.note)}</td></tr>` :
+      `<tr title="${esc(r.verdict)}"><td><b>${esc(r.ticker)}</b> <button class="chip" style="border:0;cursor:pointer" data-filing="${esc(r.ticker)}">annual report</button><div class="sub">${esc(r.verdict)}</div></td>
+       <td class="n ${cls(r.escalation_beta)}">${sgn(r.escalation_beta * 100)}%</td><td class="n">${sgn(r.brent_beta)}</td>
+       <td class="n">${r.event_n ? pct(r.event_avg) + `<div class="sub">${r.event_n} events · vs ${pct(r.random_avg)}</div>` : "–"}</td></tr>`).join("");
+  } catch (e) { $("lens").innerHTML = `<tr><td colspan="4" class="err">${esc(e.message)}</td></tr>`; }
+}
+
+let expoSrc = "0";
+async function loadExposure() {
+  $("expo").innerHTML = "loading…";
+  try {
+    const x = await (await fetch("api/exposure?ibkr=" + expoSrc)).json();
+    if (x.error) { $("expo").innerHTML = `<span class="muted">${esc(x.error)}</span>`; return; }
+    const rows = x.positions.map(p => p.weight == null ? `<tr><td><b>${esc(p.ticker)}</b></td><td colspan="3" class="sub">${esc(p.lens.note || "no data")}</td></tr>` :
+      `<tr><td><b>${esc(p.ticker)}</b><div class="sub">${p.shares} sh</div></td><td class="n">${usd(p.value)}<div class="sub">${(p.weight * 100).toFixed(1)}%</div></td>
+       <td class="n ${cls(p.lens.escalation_beta)}">${sgn(p.lens.escalation_beta * 100)}%</td><td class="n">${p.lens.event_n ? pct(p.lens.event_avg) : "–"}</td></tr>`).join("");
+    $("expo").innerHTML = `<div class="kv"><span>Book <b>${usd(x.gross_value)}</b></span><span>per 1σ escalation <b class="${cls(x.escalation_beta)}">${pct(x.escalation_beta, 2)}</b> (${usd(x.escalation_dollars)})</span><span>Brent β <b>${sgn(x.brent_beta)}</b></span></div>
+      <table><thead><tr><th>Ticker</th><th class="n">Value</th><th class="n">Esc β</th><th class="n">After signals</th></tr></thead><tbody>${rows}</tbody></table>
+      <p class="disclaimer">${esc(x.summary.slice(2).join(" "))} In-sample history; not a forecast.</p>`;
+  } catch (e) { $("expo").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+$("ask-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const q = $("ask-q").value.trim(); if (!q) return;
+  $("ask-btn").disabled = true; $("ask-a").innerHTML = '<span class="muted">thinking… (10-60 s)</span>';
+  try {
+    const r = await fetch("api/ask", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({question: q})});
+    const j = await r.json();
+    $("ask-a").innerHTML = j.error ? `<span class="err">${esc(j.error)}</span>` : esc(j.answer) +
+      `<div class="sub" style="margin-top:8px">${j.factcheck?.unverified?.length ? '<span class="err">⚠</span> ' : "✓ "}${esc(j.factcheck_note)}</div>`;
+  } catch (e) { $("ask-a").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  $("ask-btn").disabled = false;
+});
+$("lens").addEventListener("click", async ev => {
+  const t = ev.target.dataset?.filing; if (!t) return;
+  $("filing").innerHTML = `<span class="muted">reading ${esc(t)}'s latest annual report… (first time ~30-90 s)</span>`;
+  try {
+    const r = await (await fetch("api/filing?t=" + encodeURIComponent(t))).json();
+    if (r.error || !r.ok) { $("filing").innerHTML = `<span class="err">${esc(r.error || r.note)}</span>`; return; }
+    $("filing").innerHTML = `<b>${esc(r.ticker)}</b> · ${esc(r.form)} filed ${esc(r.filed)} · exposure <b>${esc(r.exposure)}</b>, escalation <b>${esc(r.direction)}</b>
+      <div>${esc(r.summary)}</div>` + r.channels.map(c => `<div class="sub" style="margin-top:6px">${c.quote_verified ? "✓" : '<span class="err">⚠ quote not found in report</span>'} <b>${esc(c.channel.replaceAll("_", " "))}</b> (${esc(c.effect)}): ${esc(c.detail)}<br>“${esc(c.quote)}”</div>`).join("") +
+      `<div class="sub" style="margin-top:6px"><a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">source filing</a></div>`;
+  } catch (e) { $("filing").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+});
+$("lens-form").addEventListener("submit", ev => { ev.preventDefault(); const q = $("lens-t").value.trim(); if (q) loadLens(q); });
+document.querySelectorAll("[data-src]").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("[data-src]").forEach(o => o.setAttribute("aria-pressed", o === b));
+  expoSrc = b.dataset.src; loadExposure();
+}));
+
 async function load() {
   try {
     const r = await fetch(`api/summary?hours=${hours}`, {cache: "no-store"});
     if (!r.ok) throw new Error(r.status);
     data = await r.json();
-    renderHero(data); renderChart(data); renderPicks(data); renderOdds(data); renderNews(data); renderFresh(data);
-    $("updated").textContent = "updated " + new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+    const cachedAt = r.headers.get("X-From-Cache");
+    renderHero(data); renderChart(data); renderPicks(data); renderOdds(data); renderNews(data); renderFresh(data); renderRecord(data);
+    $("updated").innerHTML = cachedAt
+      ? `<span class="err">offline</span> · showing data from ${esc(ago(data.now, Math.floor(Date.now() / 1000)))}`
+      : "updated " + new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
   } catch (e) {
     $("updated").innerHTML = `<span class="err">offline (${esc(e.message)})</span>`;
   }
 }
-document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => {
-  document.querySelectorAll(".tabs button").forEach(o => o.setAttribute("aria-pressed", o === b));
+document.querySelectorAll(".tabs button[data-h]").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll(".tabs button[data-h]").forEach(o => o.setAttribute("aria-pressed", o === b));
   hours = +b.dataset.h; load();
 }));
 window.addEventListener("resize", () => data && renderChart(data));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 load(); setInterval(load, 60000);
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+loadUpcoming(); loadBrief(); loadExposure(); loadLens("BNO, XLE, DAL, FRO");
 </script>
 </body>
 </html>
