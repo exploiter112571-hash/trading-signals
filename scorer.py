@@ -138,6 +138,46 @@ def ping_healthcheck(score):
         print(f"healthcheck ping failed: {exc}")
 
 
+DEADMAN_ALERT_AFTER_MINUTES = 75  # keep in step with .github/workflows/deadman.yml
+
+
+def env_value(key):
+    val = os.environ.get(key)
+    for path in TELEGRAM_ENV_FILES:
+        val = val or read_env_file(path).get(key)
+    return (val or "").strip().strip('"').strip("'") or None
+
+
+def write_heartbeat(score, now_ts):
+    """Dead-man's switch, GitHub side: write {ts, score} to a secret gist
+    (HEARTBEAT_GIST_ID) through the gh CLI. A scheduled GitHub Action reads
+    it and sends one Telegram message when it goes stale (PC off/asleep)."""
+    gist = env_value("HEARTBEAT_GIST_ID")
+    if not gist:
+        return
+    import shutil
+    import subprocess
+    gh = shutil.which("gh") or str(Path.home() / ".local" / "bin" / "gh")  # cron's PATH lacks ~/.local/bin
+    body = json.dumps({"files": {"heartbeat.json": {"content": json.dumps({"ts": now_ts, "score": score})}}})
+    try:
+        p = subprocess.run([gh, "api", "-X", "PATCH", f"gists/{gist}", "--input", "-", "--silent"],
+                           input=body, capture_output=True, text=True, timeout=30)
+        if p.returncode != 0:
+            print(f"heartbeat gist update failed: {p.stderr.strip()[:200]}")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"heartbeat gist update failed: {exc}")
+
+
+def back_online_message(prev_ts, now_ts):
+    """Pairs the GitHub watcher's 'stopped' alert: sent on the first run after
+    a gap long enough for that alert to have fired."""
+    gap = now_ts - prev_ts
+    if gap < DEADMAN_ALERT_AFTER_MINUTES * 60:
+        return None
+    last = datetime.fromtimestamp(prev_ts).strftime("%a %d %b %H:%M")
+    return f"Pipeline back online after {gap / 3600:.1f} h without data (last score {last} local)."
+
+
 # --- component: prediction-market 24h delta ---
 
 CLOB_HISTORY_URL = "https://clob.polymarket.com/prices-history"
@@ -441,7 +481,7 @@ def main():
     conn.execute(SCHEMA)
 
     now_ts = int(time.time())
-    prev = conn.execute("SELECT score FROM signals ORDER BY ts DESC LIMIT 1").fetchone()
+    prev = conn.execute("SELECT score, ts FROM signals ORDER BY ts DESC LIMIT 1").fetchone()
 
     market_component = compute_market_delta_component(conn, now_ts)
     jets_component = compute_vs_baseline_component(
@@ -485,6 +525,9 @@ def main():
         print(text + ("" if sent else "\n(Telegram NOT sent, see above)"))
 
     ping_healthcheck(score)
+    write_heartbeat(score, now_ts)
+    if prev and (msg := back_online_message(prev[1], now_ts)) and env_value("HEARTBEAT_GIST_ID"):
+        print(msg if send_telegram_message(msg) else msg + " (Telegram NOT sent)")
     print(f"Score: {score}/100")
     print(json.dumps(components, indent=2))
 
