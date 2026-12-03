@@ -156,6 +156,12 @@ def build(now, use_ibkr=False):
     conn.close()
     data["portfolio"] = portfolio_section(use_ibkr)
     try:
+        import insiders
+        data["insiders"] = insiders.recent(days=7)["trades"]
+    except Exception as exc:
+        data["insiders"] = None
+        print(f"insiders: {type(exc).__name__}: {exc}")
+    try:
         import upcoming
         data["upcoming"] = upcoming.upcoming(days=7)
         data["upcoming_later"] = upcoming.next_manual()
@@ -212,6 +218,15 @@ def render_md(d):
         else:
             import portfolio as pf
             L += [f"- {line}" for line in pf.summary_lines(x)]
+    if d.get("insiders") is not None:
+        import insiders
+        L += ["", "## Insider trades (watchlist, open market, 7 days)"]
+        rows = insiders.summary(d["insiders"])
+        L += [f"- {t}: buys ${b:,.0f}, sells ${sd:,.0f}, 10b5-1 plan sells ${sp:,.0f} ({n} trades)"
+              for t, b, sd, sp, n in rows] or ["- None filed."]
+        flagged = [x for x in d["insiders"] if x["after_signal"]]
+        if flagged:
+            L.append(f"- {len(flagged)} trade(s) came within {insiders.POST_SIGNAL_DAYS} days after a pm3-v1 signal.")
     if d.get("upcoming") is not None:
         import upcoming
         L += ["", "## Coming up (next 7 days)"]

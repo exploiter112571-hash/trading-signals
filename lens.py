@@ -20,6 +20,7 @@ Results are cached for CACHE_HOURS in signals.db table `lens_cache`.
 
     python lens.py DAL XOM FRO          # print
     python lens.py --json DAL           # machine-readable
+    python lens.py --macro              # oil, gas, gold, volatility, dollar, FX
 """
 
 import argparse
@@ -43,6 +44,21 @@ HOLD_DAYS = 5
 COST_ROUND_TRIP = 10 / 1e4
 CACHE_HOURS = 24
 MIN_OVERLAP_DAYS = 120  # trading days with both a price and an index value
+
+# Macro preset: Yahoo symbols and what they are. Futures are continuous
+# front-month series, so multi-day returns include roll effects.
+MACRO = {
+    "BZ=F": "Brent crude (front month)",
+    "CL=F": "WTI crude (front month)",
+    "NG=F": "US natural gas (front month)",
+    "GC=F": "Gold (front month)",
+    "^OVX": "Oil volatility index (OVX)",
+    "^VIX": "Equity volatility index (VIX)",
+    "DX-Y.NYB": "US dollar index",
+    "ILS=X": "USD/ILS (shekels per dollar)",
+    "NOK=X": "USD/NOK (krone, a petrocurrency)",
+    "^TNX": "US 10-year Treasury yield",
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lens_cache (
@@ -204,15 +220,21 @@ def fmt_row(r):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("tickers", nargs="+")
+    ap.add_argument("tickers", nargs="*")
+    ap.add_argument("--macro", action="store_true", help="run the macro preset (oil, gas, gold, vol, dollar, FX)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--refresh", action="store_true", help="ignore the cache")
     a = ap.parse_args()
-    res = lens(a.tickers, refresh=a.refresh)
+    tickers = a.tickers + (list(MACRO) if a.macro else [])
+    if not tickers:
+        ap.error("give tickers or --macro")
+    res = lens(tickers, refresh=a.refresh)
     if a.json:
         print(json.dumps(res, indent=2))
         return
     for r in res:
+        if r["ticker"] in MACRO:
+            print(f"{'':7}{MACRO[r['ticker']]}")
         print(fmt_row(r))
         if r["ok"]:
             print("       " + r["verdict"])

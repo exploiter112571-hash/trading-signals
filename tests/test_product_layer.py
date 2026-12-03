@@ -203,3 +203,59 @@ def test_collapse_series_keeps_first_and_counts_rest():
 def test_factcheck_ignores_month_name_dates():
     r = factcheck.check("The gap ran from Nov 26 to 30 November 2026, and Dec 3rd.", "{}")
     assert r["unverified"] == []
+
+
+# --- insiders ---
+
+import insiders  # noqa: E402
+
+FORM4 = """<?xml version="1.0"?>
+<ownershipDocument>
+  <issuer><issuerTradingSymbol>DAL</issuerTradingSymbol></issuer>
+  <reportingOwner>
+    <reportingOwnerId><rptOwnerName>Doe Jane</rptOwnerName></reportingOwnerId>
+    <reportingOwnerRelationship><isDirector>0</isDirector><isOfficer>1</isOfficer><officerTitle>CFO</officerTitle></reportingOwnerRelationship>
+  </reportingOwner>
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <transactionDate><value>2026-11-12</value></transactionDate>
+      <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+      <transactionAmounts><transactionShares><value>1000</value></transactionShares>
+        <transactionPricePerShare><value>50.5</value></transactionPricePerShare></transactionAmounts>
+    </nonDerivativeTransaction>
+    <nonDerivativeTransaction>
+      <transactionDate><value>2026-11-12</value></transactionDate>
+      <transactionCoding><transactionCode>M</transactionCode></transactionCoding>
+      <transactionAmounts><transactionShares><value>5000</value></transactionShares></transactionAmounts>
+    </nonDerivativeTransaction>
+  </nonDerivativeTable>
+  <footnotes><footnote id="F1">Sold under a Rule 10b5-1 trading plan adopted May 1.</footnote></footnotes>
+</ownershipDocument>"""
+
+
+def test_parse_form4_keeps_open_market_only_and_flags_plan():
+    (x,) = insiders.parse_form4(FORM4, "DAL")
+    assert (x["code"], x["shares"], x["value"], x["role"], x["plan_10b5_1"]) == ("S", 1000, 50500, "CFO", 1)
+    assert insiders.parse_form4(FORM4, "UAL") == []  # filing about another issuer
+
+
+def test_summary_and_grouping():
+    base = {"ticker": "RCL", "owner": "A", "role": "director", "tx_date": "2026-11-13", "code": "S",
+            "shares": 1, "price": 1, "plan_10b5_1": 0, "after_signal": None}
+    trades = [base | {"value": 100.0}, base | {"value": 50.0}, base | {"value": 7.0, "plan_10b5_1": 1},
+              base | {"value": 20.0, "code": "P", "owner": "B"}]
+    assert insiders.summary(trades) == [("RCL", 20.0, 150.0, 7.0, 4)]
+    g = insiders.grouped(trades)
+    assert [(x["owner"], x["code"], x["n"], x["value"]) for x in g] == [("A", "S", 2, 150.0), ("B", "P", 1, 20.0), ("A", "S", 1, 7.0)]
+
+
+# --- filings: PDF-style line breaks ---
+
+def test_html_to_paragraphs_rejoins_broken_lines():
+    doc = "<p>The third quarter was defined by</p><p>the escalation in the Middle East and record</p><p>freight rates.</p>"
+    assert filings.html_to_paragraphs(doc) == [
+        "The third quarter was defined by the escalation in the Middle East and record freight rates."]
+
+
+def test_macro_preset_symbols():
+    assert {"BZ=F", "^OVX", "GC=F"} <= set(lens.MACRO)

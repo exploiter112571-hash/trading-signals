@@ -115,19 +115,21 @@ def latest_brief():
 
 def lens_api(query):
     import lens
+    if query.strip().lower() == "macro":
+        return {"results": [r | {"label": lens.MACRO.get(r["ticker"])} for r in lens.lens(list(lens.MACRO))]}
     tickers = [t for t in re.split(r"[\s,]+", query.upper()) if re.fullmatch(r"\^?[A-Z]{1,5}(\.[A-Z]{1,2})?", t)][:8]
     if not tickers:
         return {"error": "give one or more tickers, e.g. DAL,XOM"}
     return {"results": lens.lens(tickers)}
 
 
-def filing_api(ticker):
+def filing_api(ticker, kind="annual"):
     import filings
     t = ticker.strip().upper()
     if not re.fullmatch(r"[A-Z]{1,5}(\.[A-Z]{1,2})?|[A-Z]{1,4}-[A-Z]", t):
         return {"error": "one ticker, e.g. DAL"}
     try:
-        return filings.analyse(t)
+        return filings.analyse(t, kind=kind)
     except RuntimeError as exc:
         return {"ticker": t, "ok": False, "note": str(exc)}
 
@@ -189,18 +191,23 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, body, "application/json")
             except sqlite3.Error as exc:
                 self._send(500, json.dumps({"error": str(exc)}).encode(), "application/json")
-        elif url.path in ("/api/brief", "/api/lens", "/api/exposure", "/api/filing", "/api/upcoming"):
+        elif url.path in ("/api/brief", "/api/lens", "/api/exposure", "/api/filing", "/api/upcoming", "/api/insiders"):
             qs = parse_qs(url.query)
             try:
                 if url.path == "/api/brief":
                     out = latest_brief()
                 elif url.path == "/api/lens":
                     out = lens_api(qs.get("t", [""])[0])
+                elif url.path == "/api/insiders":
+                    import insiders
+                    r = insiders.recent(days=30)
+                    out = {"updated": r["updated"], "summary": insiders.summary(r["trades"]),
+                           "trades": insiders.grouped(r["trades"])[:25]}
                 elif url.path == "/api/upcoming":
                     import upcoming
                     out = {"events": upcoming.upcoming(days=14), "later": upcoming.next_manual()}
                 elif url.path == "/api/filing":
-                    out = filing_api(qs.get("t", [""])[0])
+                    out = filing_api(qs.get("t", [""])[0], "quarterly" if qs.get("kind", [""])[0] == "quarterly" else "annual")
                 else:
                     out = exposure_api(qs.get("ibkr", ["0"])[0] == "1")
                 self._send(200, json.dumps(out, default=str).encode(), "application/json")

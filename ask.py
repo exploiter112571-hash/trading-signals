@@ -120,10 +120,23 @@ def build_context(question, extra_tickers=(), use_portfolio=True, portfolio_ibkr
                              for qn, p, dp in d["odds"]]
     S["upcoming_14d"] = [{k: e.get(k) for k in ("date", "time_utc", "kind", "title", "detail")}
                           for e in __import__("upcoming").upcoming(days=14)]
+    import insiders
+    ins = insiders.recent(days=30)["trades"]
+    if ins:
+        S["insider_trades_30d"] = {
+            "what": "open-market buys/sells by officers, directors, 10% owners in the watchlist (SEC Form 4); 10b5-1 = pre-scheduled",
+            "per_ticker": [dict(zip(("ticker", "buys_usd", "sells_usd", "plan_sells_usd", "n"), r)) for r in insiders.summary(ins)],
+            "largest": [{k: x[k] for k in ("tx_date", "ticker", "owner", "role", "code", "value", "plan_10b5_1", "after_signal", "n")}
+                        for x in sorted(insiders.grouped(ins), key=lambda g: -(g["value"] or 0))[:10]]}
     S["news"] = [{"title": n[0], "source": n[1], "relevance": n[2], "published": t(n[3])}
                  for n in brief.dedupe_titles(news)[:15]]
 
     tickers = find_tickers(question, extra_tickers)
+    if re.search(r"\b(macro|oil|brent|wti|crude|gas|gold|dollar|shekel|krone|currenc|fx|volatil|ovx|yield|treasur)", question, re.I):
+        import lens
+        S["macro_lens"] = {"method": "same as lens, on oil, gas, gold, volatility, dollar, FX and yields; futures are front-month",
+                           "results": [{k: v for k, v in x.items() if k != "events"} | {"label": lens.MACRO.get(x["ticker"])}
+                                       for x in lens.lens(list(lens.MACRO))]}
     if tickers:
         import lens
         S["lens"] = {"method": lens.__doc__.split("This is a historical")[0].strip(),
@@ -131,6 +144,11 @@ def build_context(question, extra_tickers=(), use_portfolio=True, portfolio_ibkr
                                  for x in lens.lens(tickers)]}
     import filings
     cached_filings = filings.latest_cached(tickers)  # cache only: no SEC fetch or API cost here
+    cached_q = filings.latest_cached(tickers, kind="quarterly")
+    if cached_q:
+        S["earnings_releases"] = {"method": "Claude's reading of each company's latest earnings release; quotes checked verbatim in code",
+                                  "results": [{k: v for k, v in r.items() if k not in ("url", "version")}
+                                              for r in cached_q.values()]}
     if cached_filings:
         S["filings"] = {"method": "Claude's reading of each company's latest annual report; quotes checked verbatim in code",
                         "results": [{k: v for k, v in r.items() if k not in ("url", "version")}

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Gulf exposure from a company's annual report (SEC 10-K / 20-F / 40-F).
+"""Gulf exposure from a company's SEC filings: the latest annual report
+(10-K / 20-F / 40-F) and, with --quarterly, the latest earnings release
+(8-K item 2.02 exhibit, or a results 6-K for foreign filers).
 
 The lens says how much a stock has moved with Gulf escalation; this says why.
 For a ticker it fetches the latest annual report from SEC EDGAR, keeps the
@@ -19,6 +21,7 @@ SEC requires automated clients to identify themselves with a contact
     python filings.py DAL XOM FRO
     python filings.py --json DAL
     python filings.py --refresh DAL      # ignore the cache
+    python filings.py --quarterly DAL    # latest earnings release instead
 """
 
 import argparse
@@ -50,7 +53,17 @@ KEYWORDS = [
 ]
 KW_RE = re.compile("|".join(re.escape(k) for k in KEYWORDS), re.I)
 
+TABLES = {"annual": "filing_exposure", "quarterly": "earnings_exposure"}
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS earnings_exposure (
+    ticker TEXT NOT NULL,
+    accession TEXT NOT NULL,
+    form TEXT, filed TEXT, url TEXT,
+    computed_at INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    result TEXT NOT NULL,
+    PRIMARY KEY (ticker, accession)
+);
 CREATE TABLE IF NOT EXISTS filing_exposure (
     ticker TEXT NOT NULL,
     accession TEXT NOT NULL,
@@ -95,6 +108,15 @@ SYSTEM = """You read excerpts from a company's annual report (SEC 10-K, 20-F or 
 - exposure: how material the Gulf is to this company according to the report: none, low, medium or high.
 - direction: whether escalation (higher oil prices, disrupted shipping, regional conflict) would on balance help (benefits), hurt, have mixed effects, or the report doesn't say (unclear).
 - channels: each distinct way the report links the company to the region or to oil/shipping shocks. For each, quote one sentence or clause VERBATIM from the excerpts (exact wording, no ellipses or edits) that supports it. Omit a channel you can't support with a quote. Generic boilerplate risk factors ("geopolitical events could affect our business") count only as low exposure.
+- summary: at most 50 words, plain English, no figures that aren't in the quotes."""
+
+
+SYSTEM_QUARTERLY = """You read excerpts from a company's quarterly earnings release (SEC 8-K exhibit or 6-K) and report what the company said THIS QUARTER about the Persian Gulf / Strait of Hormuz region, the Middle East, oil and fuel prices, or shipping routes.
+
+- Use only the excerpts. Don't use outside knowledge of the company.
+- exposure: how much the release says these factors affected the quarter or the outlook: none (not mentioned or only in boilerplate), low, medium or high.
+- direction: whether the company says they helped (benefits), hurt, had mixed effects, or doesn't say (unclear).
+- channels: each distinct effect the release describes (fuel cost, revenue, rerouting, freight rates, guidance...). For each, quote one sentence or clause VERBATIM from the excerpts (exact wording, no ellipses or edits). Omit anything you can't quote. Forward-looking-statement boilerplate counts as none.
 - summary: at most 50 words, plain English, no figures that aren't in the quotes."""
 
 
@@ -151,6 +173,48 @@ def latest_annual(cik, ua):
     return None
 
 
+def pick_exhibit(cik, acc, primary, ua):
+    """The press-release document of a filing: an EX-99 file if named so,
+    else the largest .htm that isn't the cover document."""
+    folder = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc.replace('-', '')}/"
+    items = get(folder + "index.json", ua).json()["directory"]["item"]
+    htm = [x for x in items if x["name"].lower().endswith((".htm", ".html"))
+           and "index" not in x["name"].lower() and x["name"] != primary]
+    named = [x for x in htm if re.search(r"ex[-_]?99|exhibit[-_]?99|ex991", x["name"], re.I)]
+    pool = named or htm
+    if not pool:
+        return folder + primary
+    best = max(pool, key=lambda x: int(x.get("size") or 0))
+    return folder + best["name"]
+
+
+RESULTS_RE = re.compile(r"(first|second|third|fourth|1st|2nd|3rd|4th)[- ]quarter|quarter ended|\bQ[1-4]\b|"
+                        r"(three|six|nine|twelve) months ended", re.I)
+
+
+MIN_RESULTS_6K_BYTES = 100_000  # skips buyback/holding notices; results releases are bigger
+
+
+def latest_quarterly(cik, ua, max_6k=8):
+    """Latest earnings release: 8-K with item 2.02, or (foreign filers) the
+    newest of the last few 6-Ks whose text opens like a results release."""
+    sub = get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", ua).json()
+    r = sub["filings"]["recent"]
+    seen_6k = 0
+    for i, form in enumerate(r["form"]):
+        acc, primary = r["accessionNumber"][i], r["primaryDocument"][i]
+        meta = {"name": sub.get("name"), "form": form, "filed": r["filingDate"][i], "accession": acc}
+        if form == "8-K" and "2.02" in (r["items"][i] or ""):
+            return meta | {"form": "8-K 2.02", "url": pick_exhibit(cik, acc, primary, ua)}
+        if form == "6-K" and seen_6k < max_6k and int(r["size"][i] or 0) >= MIN_RESULTS_6K_BYTES:
+            seen_6k += 1
+            url = pick_exhibit(cik, acc, primary, ua)
+            text = " ".join(html_to_paragraphs(get(url, ua).text))[:6000]
+            if RESULTS_RE.search(text) and re.search(r"results|earnings|net income", text, re.I):
+                return meta | {"url": url}
+    return None
+
+
 BLOCK = re.compile(r"<\s*/?\s*(p|div|br|tr|li|h[1-6]|table|section)\b[^>]*>", re.I)
 
 
@@ -159,7 +223,22 @@ def html_to_paragraphs(doc):
     doc = BLOCK.sub("\n", doc)
     doc = re.sub(r"<[^>]+>", " ", doc)
     text = html.unescape(doc).replace("\xa0", " ")
-    paras = [re.sub(r"\s+", " ", p).strip() for p in text.split("\n")]
+    lines = [re.sub(r"\s+", " ", p).strip() for p in text.split("\n")]
+    # Rejoin lines that don't end a sentence (PDF-converted releases break
+    # every line), so quotes that span lines can still be verified.
+    paras, buf = [], ""
+    for line in lines:
+        if not line:
+            if buf and buf[-1] in ".!?:;\"”)":
+                paras.append(buf)
+                buf = ""
+            continue
+        buf = f"{buf} {line}".strip()
+        if buf[-1] in ".!?:;\"”)" or len(buf) > 2500:
+            paras.append(buf)
+            buf = ""
+    if buf:
+        paras.append(buf)
     return [p for p in paras if len(p) >= 60]
 
 
@@ -193,8 +272,8 @@ def verify_quotes(result, excerpts):
     return result
 
 
-def cached(conn, ticker, accession=None):
-    sql = "SELECT result FROM filing_exposure WHERE ticker = ? AND version = ?"
+def cached(conn, ticker, accession=None, kind="annual"):
+    sql = f"SELECT result FROM {TABLES[kind]} WHERE ticker = ? AND version = ?"
     args = [ticker, VERSION]
     if accession:
         sql += " AND accession = ?"
@@ -203,31 +282,31 @@ def cached(conn, ticker, accession=None):
     return json.loads(row[0]) if row else None
 
 
-def latest_cached(tickers):
+def latest_cached(tickers, kind="annual"):
     """Cached results only (no network, no API cost) for the given tickers."""
     try:
         conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
-        out = {t: r for t in tickers if (r := cached(conn, t))}
+        out = {t: r for t in tickers if (r := cached(conn, t, kind=kind))}
         conn.close()
         return out
     except sqlite3.Error:
         return {}
 
 
-def fetch_excerpts(ticker):
+def fetch_excerpts(ticker, kind="annual"):
     """SEC part only (no Claude): filing metadata and the selected passages."""
     ua = user_agent()
     cik = cik_for(ticker, ua)
     if not cik:
         return None, [], 0
-    f = latest_annual(cik, ua)
+    f = (latest_quarterly if kind == "quarterly" else latest_annual)(cik, ua)
     if not f:
         return None, [], 0
     ex, n = select_excerpts(html_to_paragraphs(get(f["url"], ua).text))
     return f, ex, n
 
 
-def analyse(ticker, refresh=False):
+def analyse(ticker, refresh=False, kind="annual"):
     import ask
     ticker = ticker.upper()
     ua = user_agent()
@@ -236,26 +315,28 @@ def analyse(ticker, refresh=False):
     cik = cik_for(ticker, ua)
     if not cik:
         return {"ticker": ticker, "ok": False, "note": "not an SEC filer (ETF/fund or foreign-only listing?)"}
-    f = latest_annual(cik, ua)
+    f = (latest_quarterly if kind == "quarterly" else latest_annual)(cik, ua)
     if not f:
-        return {"ticker": ticker, "ok": False, "note": "no 10-K, 20-F or 40-F on EDGAR"}
-    if not refresh and (hit := cached(conn, ticker, f["accession"])):
+        return {"ticker": ticker, "ok": False, "note": "no earnings release (8-K 2.02 / results 6-K) on EDGAR"
+                if kind == "quarterly" else "no 10-K, 20-F or 40-F on EDGAR"}
+    if not refresh and (hit := cached(conn, ticker, f["accession"], kind=kind)):
         return hit
     paras = html_to_paragraphs(get(f["url"], ua).text)
     excerpts, n_hits = select_excerpts(paras)
     base = {"ticker": ticker, "company": f["name"], "form": f["form"], "filed": f["filed"], "url": f["url"],
-            "paragraphs_matched": n_hits}
+            "paragraphs_matched": n_hits, "kind": kind}
+    doc = "earnings release" if kind == "quarterly" else "annual report"
     if not excerpts:
         result = base | {"ok": True, "exposure": "none", "direction": "unclear", "channels": [],
-                         "summary": "The annual report doesn't mention the Gulf, oil prices or shipping routes.",
+                         "summary": f"The {doc} doesn't mention the Gulf, oil prices or shipping routes.",
                          "quotes_unverified": 0}
     else:
         body = "\n\n".join(f"[{i + 1}] {p}" for i, p in enumerate(excerpts))
-        text = ask.call_claude(SYSTEM, f"Company: {f['name']} ({ticker}), {f['form']} filed {f['filed']}.\n\n"
+        text = ask.call_claude(SYSTEM_QUARTERLY if kind == "quarterly" else SYSTEM, f"Company: {f['name']} ({ticker}), {f['form']} filed {f['filed']}.\n\n"
                                        f"Excerpts:\n{body}", max_tokens=8000, json_schema=OUTPUT_SCHEMA)
         result = verify_quotes(base | {"ok": True} | json.loads(text), excerpts)
     result["version"] = VERSION
-    conn.execute("INSERT OR REPLACE INTO filing_exposure VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    conn.execute(f"INSERT OR REPLACE INTO {TABLES[kind]} VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                  (ticker, f["accession"], f["form"], f["filed"], f["url"], int(time.time()), VERSION,
                   json.dumps(result)))
     conn.commit()
@@ -269,7 +350,7 @@ def fmt(r):
     lines = [f"{r['ticker']} ({r.get('company')}, {r['form']} filed {r['filed']}): exposure {r['exposure'].upper()}, "
              f"escalation {r['direction']}", f"  {r['summary']}"]
     for ch in r["channels"]:
-        mark = "" if ch["quote_verified"] else "  [QUOTE NOT FOUND IN REPORT]"
+        mark = "" if ch["quote_verified"] else "  [QUOTE NOT FOUND IN FILING]"
         lines.append(f"  - {ch['channel']} ({ch['effect']}): {ch['detail']}{mark}")
         lines.append(f"      \"{ch['quote']}\"")
     if r.get("quotes_unverified"):
@@ -283,12 +364,14 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--refresh", action="store_true")
     ap.add_argument("--excerpts-only", action="store_true", help="fetch from SEC and show the passages; no API call")
+    ap.add_argument("--quarterly", action="store_true", help="latest earnings release instead of the annual report")
     a = ap.parse_args()
+    kind = "quarterly" if a.quarterly else "annual"
     if a.excerpts_only:
         for t in a.tickers:
-            f, ex, n = fetch_excerpts(t.upper())
+            f, ex, n = fetch_excerpts(t.upper(), kind)
             if not f:
-                print(f"{t.upper()}: no annual report found")
+                print(f"{t.upper()}: no {'earnings release' if a.quarterly else 'annual report'} found")
                 continue
             print(f"{t.upper()} {f['name']} {f['form']} filed {f['filed']}: {n} matching paragraphs, "
                   f"{len(ex)} kept ({sum(map(len, ex)):,} chars)")
@@ -298,7 +381,7 @@ def main():
     out = []
     for t in a.tickers:
         try:
-            r = analyse(t, refresh=a.refresh)
+            r = analyse(t, refresh=a.refresh, kind=kind)
         except (RuntimeError, requests.RequestException) as exc:
             r = {"ticker": t.upper(), "ok": False, "note": str(exc)}
         out.append(r)
