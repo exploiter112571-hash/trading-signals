@@ -18,7 +18,7 @@ nothing collects, nothing scores and no alerts go out.
 - **Added 2026-12-03:**
   - Windows idle hibernate is now off on mains power. It was set to 3 hours on AC and on battery; background cron jobs don't count as activity, so Windows hibernated mid-collection. Battery is unchanged. To restore: `powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 10800` then `powercfg.exe /setactive SCHEME_CURRENT`.
   - The market-odds component no longer reads 0 after sleep. When there is no locally collected price from 24 h ago, `scorer.py` takes it from Polymarket's own price history (`odds_backfill`, kept apart from `odds`), so the score is complete on the first run after waking.
-  - Dead-man's switch: `scorer.py` pings `HEALTHCHECK_URL` after every run. With a free healthchecks.io check, you get an alert when the pings stop. This covers the "PC is off, nothing runs to send the alert" case below.
+  - Dead-man's switch: `scorer.py` updates a secret heartbeat gist after every run. A scheduled GitHub Action (`deadman.yml`) sends one Telegram message per outage once the heartbeat is 75 min old, and the scorer sends "back online" when it resumes. This covers the "PC is off, nothing runs to send the alert" case below. `HEALTHCHECK_URL` (healthchecks.io) also works as an alternative.
 - **Real fix:** move it to an always-on server or VPS.
 
 ## 2. It depends on a fragile chain of unofficial data sources
@@ -45,7 +45,7 @@ Osiris, a third-party app run locally, and Osiris scrapes community feeds.
   A feed stale for over an hour sends one Telegram "DOWN" message, and its
   recovery sends one "RECOVERED" (state in the `feed_status` table).
   If the PC itself is off, nothing runs to send the alert. The external
-  dead-man's switch (`HEALTHCHECK_URL`, risk 1) covers that once it is configured.
+  dead-man's switch (heartbeat gist + `deadman` GitHub Action, risk 1) covers that.
 - **Would do:** move to official sources where possible.
 
 ## 3. The score is uncalibrated and partly measures the wrong thing

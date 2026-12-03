@@ -51,7 +51,9 @@ Built around the frozen signal, not into it: nothing here changes `pm3-v1` or it
 
 ## Setup
 
-Optional dead-man's switch: create a free check at healthchecks.io (period 15 min, grace 45 min, notify via its Telegram or email integration) and put its ping URL in `.env` as `HEALTHCHECK_URL=...`. `scorer.py` pings it after every run, so you hear about it when the PC stops collecting.
+Dead-man's switch (in use): `scorer.py` writes `{ts, score}` to a secret gist (`HEARTBEAT_GIST_ID` in `.env`) through the `gh` CLI after every run, and the scheduled **deadman** GitHub Action checks it every 30 minutes, sending one Telegram message when it goes stale for 75 minutes. Repo secrets used: `HEARTBEAT_GIST_ID`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL`. The next run after such a gap sends "back online". Test it from the Actions tab: deadman → Run workflow → test.
+
+Alternative dead-man's switch: create a free check at healthchecks.io (period 15 min, grace 45 min, notify via its Telegram or email integration) and put its ping URL in `.env` as `HEALTHCHECK_URL=...`. `scorer.py` pings it after every run, so you hear about it when the PC stops collecting.
 
 Requires a `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHANNEL` in a `.env` file (path configurable via `EWS_ENV_PATH` in `scorer.py`) for alert delivery. Neither script has any credentials hardcoded.
 
