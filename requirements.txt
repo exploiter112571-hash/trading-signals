@@ -5,3 +5,5 @@ yfinance==1.5.2
 numpy==2.5.2     # research/ and pm_daily_signal.py
 pandas==3.0.5    # research/ and pm_daily_signal.py
 ib-insync==0.9.86  # ibkr/ only (manual paper trading)
+anthropic==2.16.0  # ask.py (and dashboard Ask) only
+pytest  # tests/

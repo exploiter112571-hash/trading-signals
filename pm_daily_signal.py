@@ -159,6 +159,8 @@ def main():
                 f"Rule: {RULE_TRADES} at the next US close, hold {RULE_HOLD_DAYS} trading days.\n"
                 f"Research signal, not advice; nothing is traded automatically.")
         print(text if send_telegram_message(text) else text + "\n(Telegram NOT sent)")
+        from explain import spawn  # plain-English follow-up, in the background
+        spawn("signal", "--day", day.strftime("%Y-%m-%d"))
 
 
 if __name__ == "__main__":
