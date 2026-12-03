@@ -235,6 +235,18 @@ def fetch_markets():
     return markets
 
 
+def extract_yes_token(market):
+    """CLOB token id of the YES outcome (for price history), or None."""
+    try:
+        outcomes, tokens = market.get("outcomes"), market.get("clobTokenIds")
+        outcomes = json.loads(outcomes) if isinstance(outcomes, str) else outcomes
+        tokens = json.loads(tokens) if isinstance(tokens, str) else tokens
+        i = [o.lower() for o in outcomes].index("yes") if outcomes and "yes" in [o.lower() for o in outcomes] else 0
+        return str(tokens[i])
+    except (TypeError, ValueError, IndexError, json.JSONDecodeError, AttributeError):
+        return None
+
+
 def extract_yes_probability(market):
     try:
         prices = market.get("outcomePrices")
@@ -454,18 +466,25 @@ def main():
     # page set is not stored either: it would skew the market average. ---
     try:
         markets = fetch_markets()
-        rows = []
+        rows, tokens = [], []
         for market in markets:
             question = market.get("question")
             if not matches_keywords(question):
                 continue
             rows.append((ts, market.get("slug"), question, extract_yes_probability(market)))
+            if (tok := extract_yes_token(market)):
+                tokens.append((market.get("slug"), tok, ts))
 
         if rows:
             conn.executemany(
                 "INSERT INTO odds (ts, slug, question, yes_probability) VALUES (?, ?, ?, ?)",
                 rows,
             )
+        if tokens:
+            # scorer.py uses these to fetch a market's 24h-old price from
+            # Polymarket's history when the PC was asleep 24 h ago.
+            conn.execute("CREATE TABLE IF NOT EXISTS odds_tokens (slug TEXT PRIMARY KEY, yes_token TEXT, updated_ts INTEGER)")
+            conn.executemany("INSERT OR REPLACE INTO odds_tokens VALUES (?, ?, ?)", tokens)
         conn.commit()
         print(f"Matched {len(rows)} market(s) out of {len(markets)} fetched.")
     except Exception as exc:

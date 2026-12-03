@@ -15,6 +15,10 @@ nothing collects, nothing scores and no alerts go out.
   (`deploy/start-wsl-ibgateway.vbs`), a market-hours guard in
   `ibkr/place_order.py`, and GTC stops held on IBKR's servers, so open
   positions stay protected while the PC is off.
+- **Added 2026-12-03:**
+  - Windows idle hibernate is now off on mains power. It was set to 3 hours on AC and on battery; background cron jobs don't count as activity, so Windows hibernated mid-collection. Battery is unchanged. To restore: `powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 10800` then `powercfg.exe /setactive SCHEME_CURRENT`.
+  - The market-odds component no longer reads 0 after sleep. When there is no locally collected price from 24 h ago, `scorer.py` takes it from Polymarket's own price history (`odds_backfill`, kept apart from `odds`), so the score is complete on the first run after waking.
+  - Dead-man's switch: `scorer.py` pings `HEALTHCHECK_URL` after every run. With a free healthchecks.io check, you get an alert when the pings stop. This covers the "PC is off, nothing runs to send the alert" case below.
 - **Real fix:** move it to an always-on server or VPS.
 
 ## 2. It depends on a fragile chain of unofficial data sources
@@ -40,8 +44,8 @@ Osiris, a third-party app run locally, and Osiris scrapes community feeds.
   and not stored, and `scorer.py` checks every feed's freshness each run.
   A feed stale for over an hour sends one Telegram "DOWN" message, and its
   recovery sends one "RECOVERED" (state in the `feed_status` table).
-  Not covered: if the PC itself is off, nothing runs to send the alert; that
-  needs an external dead-man's switch or an always-on host (risk 1).
+  If the PC itself is off, nothing runs to send the alert. The external
+  dead-man's switch (`HEALTHCHECK_URL`, risk 1) covers that once it is configured.
 - **Would do:** move to official sources where possible.
 
 ## 3. The score is uncalibrated and partly measures the wrong thing

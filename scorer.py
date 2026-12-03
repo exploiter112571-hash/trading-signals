@@ -121,12 +121,78 @@ def send_telegram_message(text):
     return True
 
 
+def ping_healthcheck(score):
+    """Dead-man's switch: tell an external monitor (e.g. healthchecks.io) this
+    run scored. If the PC sleeps, crashes or loses network, the pings stop
+    and the monitor alerts you -- the one failure this pipeline can't report
+    itself. URL from HEALTHCHECK_URL (env or .env); no URL, no ping."""
+    url = os.environ.get("HEALTHCHECK_URL")
+    for path in TELEGRAM_ENV_FILES:
+        url = url or read_env_file(path).get("HEALTHCHECK_URL")
+    url = (url or "").strip().strip('"').strip("'")
+    if not url:
+        return
+    try:
+        requests.post(url, data=f"score {score}", timeout=10)
+    except requests.RequestException as exc:
+        print(f"healthcheck ping failed: {exc}")
+
+
 # --- component: prediction-market 24h delta ---
+
+CLOB_HISTORY_URL = "https://clob.polymarket.com/prices-history"
+HISTORY_TIMEOUT_SECONDS = 6
+HISTORY_MAX_FAILURES = 3      # stop asking Polymarket after this many errors in one run
+FRESH_MARKET_SECONDS = 60 * 60  # only backfill markets seen in the last hour
+
+BACKFILL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS odds_backfill (
+    slug TEXT NOT NULL,
+    ts INTEGER NOT NULL,          -- time of Polymarket's price point
+    yes_probability REAL NOT NULL,
+    fetched_ts INTEGER NOT NULL,
+    PRIMARY KEY (slug, ts)
+);
+CREATE TABLE IF NOT EXISTS odds_tokens (slug TEXT PRIMARY KEY, yes_token TEXT, updated_ts INTEGER);
+"""
+
+
+def backfill_old_price(conn, slug, now_ts, state):
+    """24h-old YES price for a market from Polymarket's own price history,
+    for when this PC wasn't running 24 h ago. Cached in odds_backfill (kept
+    apart from `odds`, which only holds what the poller observed)."""
+    lo, hi = now_ts - DELTA_WINDOW_SECONDS - DELTA_MAX_SLACK_SECONDS, now_ts - DELTA_WINDOW_SECONDS
+    row = conn.execute("SELECT yes_probability FROM odds_backfill WHERE slug = ? AND ts BETWEEN ? AND ? "
+                       "ORDER BY ts DESC LIMIT 1", (slug, lo, hi)).fetchone()
+    if row:
+        return row[0]
+    if state["failures"] >= HISTORY_MAX_FAILURES:
+        return None
+    tok = conn.execute("SELECT yes_token FROM odds_tokens WHERE slug = ?", (slug,)).fetchone()
+    if not tok:
+        return None
+    try:
+        resp = requests.get(CLOB_HISTORY_URL, params={"market": tok[0], "startTs": lo, "endTs": hi, "fidelity": 60},
+                            timeout=HISTORY_TIMEOUT_SECONDS)
+        resp.raise_for_status()
+        points = [pt for pt in resp.json().get("history", []) if lo <= pt["t"] <= hi]
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        state["failures"] += 1
+        return None
+    if not points:
+        return None
+    pt = max(points, key=lambda x: x["t"])
+    conn.execute("INSERT OR REPLACE INTO odds_backfill VALUES (?, ?, ?, ?)", (slug, pt["t"], float(pt["p"]), now_ts))
+    return float(pt["p"])
+
 
 def compute_market_delta_component(conn, now_ts):
     markets = [r[0] for r in conn.execute("SELECT DISTINCT slug FROM odds")]
     if not markets:
         return {"raw_avg_delta": None, "points": 0, "note": "no market data"}
+    conn.executescript(BACKFILL_SCHEMA)
+    state = {"failures": 0}
+    n_backfilled = 0
 
     deltas = []
     for slug in markets:
@@ -139,15 +205,30 @@ def compute_market_delta_component(conn, now_ts):
             "ORDER BY ts DESC LIMIT 1",
             (slug, now_ts - DELTA_WINDOW_SECONDS, now_ts - DELTA_WINDOW_SECONDS - DELTA_MAX_SLACK_SECONDS),
         ).fetchone()
+        if newer and newer[0] is not None and not (older and older[0] is not None):
+            # PC was off 24 h ago: use Polymarket's history, for markets seen this hour.
+            seen = conn.execute("SELECT MAX(ts) FROM odds WHERE slug = ?", (slug,)).fetchone()[0]
+            if seen and now_ts - seen <= FRESH_MARKET_SECONDS:
+                p_old = backfill_old_price(conn, slug, now_ts, state)
+                if p_old is not None:
+                    older = (p_old,)
+                    n_backfilled += 1
         if newer and older and newer[0] is not None and older[0] is not None:
             deltas.append(newer[0] - older[0])
+    conn.commit()
 
     if not deltas:
-        return {"raw_avg_delta": None, "points": 0, "note": "no 24h-old pair available yet"}
+        note = "no 24h-old pair available yet"
+        if state["failures"]:
+            note += f" (Polymarket history unreachable: {state['failures']} errors)"
+        return {"raw_avg_delta": None, "points": 0, "note": note}
 
     avg_delta = sum(deltas) / len(deltas)
     points = clamp(avg_delta / MARKET_DELTA_FULL_SCALE, 0, 1) * MARKET_DELTA_MAX_POINTS
-    return {"raw_avg_delta": round(avg_delta, 4), "n_markets": len(deltas), "points": round(points, 2)}
+    out = {"raw_avg_delta": round(avg_delta, 4), "n_markets": len(deltas), "points": round(points, 2)}
+    if n_backfilled:
+        out["n_backfilled"] = n_backfilled  # 24h-old price taken from Polymarket's history
+    return out
 
 
 # --- component: Gulf jet count vs 7-day average ---
@@ -403,6 +484,7 @@ def main():
         sent = send_telegram_message(text)
         print(text + ("" if sent else "\n(Telegram NOT sent, see above)"))
 
+    ping_healthcheck(score)
     print(f"Score: {score}/100")
     print(json.dumps(components, indent=2))
 

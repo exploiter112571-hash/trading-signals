@@ -259,3 +259,33 @@ def test_html_to_paragraphs_rejoins_broken_lines():
 
 def test_macro_preset_symbols():
     assert {"BZ=F", "^OVX", "GC=F"} <= set(lens.MACRO)
+
+
+# --- scorer: 24h-old price from Polymarket history when the PC was off ---
+
+import sqlite3 as _sqlite3  # noqa: E402
+import scorer  # noqa: E402
+
+
+def test_market_delta_backfills_from_history(monkeypatch):
+    now = 1_800_000_000
+    conn = _sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE odds (ts INTEGER, slug TEXT, question TEXT, yes_probability REAL)")
+    conn.execute("INSERT INTO odds VALUES (?, 'm1', 'q', 0.30)", (now - 600,))   # seen now, nothing 24h ago
+    conn.executescript(scorer.BACKFILL_SCHEMA)
+    conn.execute("INSERT INTO odds_tokens VALUES ('m1', 'tok1', ?)", (now,))
+    calls = []
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"history": [{"t": now - 86400 - 7200, "p": 0.18}, {"t": now - 86400 - 600, "p": 0.20}]}
+
+    monkeypatch.setattr(scorer.requests, "get", lambda *a, **k: calls.append(k["params"]) or Resp())
+    c = scorer.compute_market_delta_component(conn, now)
+    assert c["n_backfilled"] == 1 and abs(c["raw_avg_delta"] - 0.10) < 1e-9
+    assert np.isclose(c["points"], 0.10 / scorer.MARKET_DELTA_FULL_SCALE * scorer.MARKET_DELTA_MAX_POINTS)
+    scorer.compute_market_delta_component(conn, now)   # second run: served from odds_backfill
+    assert len(calls) == 1 and calls[0]["market"] == "tok1"
