@@ -30,6 +30,7 @@ jobs:
       - name: "Check heartbeat age, alert once per outage"
         env:
           GIST_ID: ${{ secrets.HEARTBEAT_GIST_ID }}
+          GIST_OWNER: ${{ github.repository_owner }}
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT: ${{ secrets.TELEGRAM_CHANNEL }}
           ALERT_AFTER_MIN: "75"
@@ -38,8 +39,10 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, time, urllib.request, urllib.parse
-          g = json.load(urllib.request.urlopen(f"https://api.github.com/gists/{os.environ['GIST_ID']}", timeout=20))
-          hb = json.loads(g["files"]["heartbeat.json"]["content"])
+          # Raw file, not the REST API: unauthenticated API calls from shared
+          # runners hit "rate limit exceeded". Raw can lag ~5 min (CDN cache).
+          url = f"https://gist.githubusercontent.com/{os.environ['GIST_OWNER']}/{os.environ['GIST_ID']}/raw/heartbeat.json?t={int(time.time())}"
+          hb = json.load(urllib.request.urlopen(url, timeout=20))
           age_min = (time.time() - hb["ts"]) / 60
           after, window = float(os.environ["ALERT_AFTER_MIN"]), float(os.environ["WINDOW_MIN"])
           last = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(hb["ts"]))
