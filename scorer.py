@@ -1,14 +1,26 @@
 #!/usr/bin/env python3
-"""Read the latest signals.db rows and compute a 0-100 composite risk score:
+"""Compute the 0-100 Gulf escalation score (SCORE_VERSION pm-pctl-v1).
 
-  - prediction-market 24h delta   (up to 35 pts)
-  - Gulf jet count vs 7-day avg   (up to 25 pts)
-  - GDELT conflict events vs 7-day avg (up to 20 pts)
-  - VIX level, fetched fresh via yfinance (up to 20 pts)
+The score is a percentile: where today's signed 3-day Polymarket escalation
+index (pm3_z, the index behind the frozen pm3-v1 rule; research/pm_signal.py)
+stands against every daily value since the history starts (Sep 2024). 98
+means higher than 98% of past days. Today's value is live: each open
+market's current price is fed in as if the day closed now. If that fails,
+the latest daily value is used and the component says so.
+
+Why: the research found that GDELT news volume and jets predict nothing
+(research/FINDINGS.md, research/JETS_RESULTS.md), and VIX only predicts
+general volatility. Under the old points score (now in table signals_v0)
+VIX gave ~66% of the points, the Polymarket part 4%, and the score never
+reached its alert level of 60. Jets, GDELT and VIX are still logged, under
+"context", with no points: they show what is happening now.
+
+Caveat: the backtest used the once-a-day value; intraday readings are not
+backtested.
 
 Every run is logged to table `signals` (ts, score, components JSON) in the
-same signals.db. If score >= ALERT_THRESHOLD, sends a Telegram message with
-the full breakdown. Telegram credentials (TELEGRAM_BOT_TOKEN,
+same signals.db. If score >= ALERT_THRESHOLD (top 2% of days), sends a
+Telegram message with the breakdown. Telegram credentials (TELEGRAM_BOT_TOKEN,
 TELEGRAM_CHANNEL) are read from, first match wins: the environment, this
 repo's .env (see .env.example), then ~/ews/.env.
 """
@@ -29,7 +41,12 @@ DB_PATH = os.environ.get("SIGNALS_DB", str(HERE / "signals.db"))
 TELEGRAM_ENV_FILES = [HERE / ".env", Path.home() / "ews" / ".env"]
 REQUEST_TIMEOUT_SECONDS = 15
 
-ALERT_THRESHOLD = 60
+SCORE_VERSION = "pm-pctl-v1"
+# Percentile bands of the score (share of past days with a lower pm3_z).
+ALERT_THRESHOLD = 98   # top 2% of days
+ELEVATED_AT = 90       # top 10% of days
+LIVE_PRICE_MAX_AGE_SECONDS = 2 * 60 * 60  # a "current" price older than this is not used
+LIVE_PRICE_WORKERS = 6
 
 LOOKBACK_DAYS = 7
 DELTA_WINDOW_SECONDS = 24 * 60 * 60
@@ -334,6 +351,90 @@ def compute_vix_component():
     return {"raw_vix": round(vix_level, 2), "points": round(points, 2)}
 
 
+# --- the score: live pm3_z as a percentile of its daily history ---
+
+def _pm_signal():
+    import sys
+    sys.path.insert(0, str(HERE / "research"))
+    import pm_signal
+    return pm_signal
+
+
+def fetch_live_prices(tokens, now_ts):
+    """Current YES price per token from the CLOB hourly series (newest point,
+    if no older than LIVE_PRICE_MAX_AGE_SECONDS)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(token):
+        try:
+            r = requests.get(CLOB_HISTORY_URL, params={"market": token, "interval": "1d", "fidelity": 60},
+                             timeout=HISTORY_TIMEOUT_SECONDS)
+            r.raise_for_status()
+            pts = [(int(h["t"]), float(h["p"])) for h in r.json().get("history") or []]
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            return token, None
+        pts = [pt for pt in pts if now_ts - LIVE_PRICE_MAX_AGE_SECONDS <= pt[0] <= now_ts + 300]
+        return token, (max(pts)[1] if pts else None)
+
+    with ThreadPoolExecutor(LIVE_PRICE_WORKERS) as pool:
+        return {t: p for t, p in pool.map(one, tokens) if p is not None}
+
+
+def compute_pm_component(now_ts):
+    import pandas as pd
+
+    pm = _pm_signal()
+    today = pd.Timestamp(now_ts, unit="s").normalize()
+    next_midnight = int((today + pd.Timedelta(days=1)).timestamp())
+    try:
+        rconn = sqlite3.connect(f"file:{pm.DB_PATH}?mode=ro", uri=True)
+        tokens = [r[0] for r in rconn.execute(
+            "SELECT token FROM pm_markets WHERE direction != 0 AND closed = 0 "
+            "AND (end_date IS NULL OR end_date = '' OR end_date > ?)",
+            ((today + pd.Timedelta(days=pm.END_BUFFER_DAYS)).strftime("%Y-%m-%d"),))]
+        rconn.close()
+    except sqlite3.Error as exc:
+        return {"points": 0, "note": f"research.db unavailable: {exc}"}
+    live = fetch_live_prices(tokens, now_ts) if tokens else {}
+    extra = pd.DataFrame([(t, next_midnight, p) for t, p in live.items()], columns=["token", "ts", "p"])
+    idx = pm.build_index(extra)
+    # Stamp next_midnight -> signal day `today` (build_index shifts by a day).
+    hist = idx.pm3_z[idx.index < today].dropna()
+    if hist.empty:
+        return {"points": 0, "note": "no pm3_z history"}
+    out = {"n_live_prices": len(live), "n_open_markets": len(tokens), "history_days": int(len(hist)),
+           "history_from": hist.index.min().strftime("%Y-%m-%d"),
+           "z_at_elevated": round(float(hist.quantile(ELEVATED_AT / 100)), 2),
+           "z_at_alert": round(float(hist.quantile(ALERT_THRESHOLD / 100)), 2)}
+    row = idx.loc[today] if today in idx.index else None
+    if row is not None and pd.notna(row.pm3_z):
+        z, n_active, basis = float(row.pm3_z), int(row.n_active), "live"
+    else:
+        z, n_active = float(hist.iloc[-1]), int(idx.n_active.get(hist.index[-1], 0) or 0)
+        basis = f"daily value for {hist.index[-1]:%Y-%m-%d} (live reading unavailable)"
+    points = round(100.0 * float((hist < z).mean()), 1)
+    out.update({"pm3_z": round(z, 2), "n_active": n_active, "basis": basis, "points": points})
+    return out
+
+
+def strip_points(component):
+    """Context components keep their raw readings but carry no points."""
+    return {k: v for k, v in component.items() if k != "points"}
+
+
+def archive_old_scale(conn):
+    """Move rows scored on the old points scale to signals_v0 (kept, not
+    deleted), so history, charts and trends only compare like with like."""
+    conn.execute("CREATE TABLE IF NOT EXISTS signals_v0 (ts INTEGER NOT NULL, score REAL NOT NULL, "
+                 "components TEXT NOT NULL)")
+    marker = f'%"version": "{SCORE_VERSION}"%'
+    n = conn.execute("INSERT INTO signals_v0 SELECT * FROM signals WHERE components NOT LIKE ?", (marker,)).rowcount
+    if n:
+        conn.execute("DELETE FROM signals WHERE components NOT LIKE ?", (marker,))
+        print(f"Archived {n} old-scale score rows to signals_v0.")
+    conn.commit()
+
+
 # --- shadow components (God's Eye View sources; see docs/OSINT_SOURCES.md) ---
 # Computed and logged with every score so they can be compared against the
 # Osiris-based jets/gdelt components, but their points are NOT added to the
@@ -479,11 +580,15 @@ def main():
     print(f"--- {datetime.now().isoformat(timespec='seconds')}", flush=True)
     conn = sqlite3.connect(DB_PATH)
     conn.execute(SCHEMA)
+    archive_old_scale(conn)
 
     now_ts = int(time.time())
     prev = conn.execute("SELECT score, ts FROM signals ORDER BY ts DESC LIMIT 1").fetchone()
+    if prev is None:  # first run on the new scale: keep "back online" working
+        old = conn.execute("SELECT score, ts FROM signals_v0 ORDER BY ts DESC LIMIT 1").fetchone()
+        prev = (0.0, old[1]) if old else None
 
-    market_component = compute_market_delta_component(conn, now_ts)
+    pm_component = compute_pm_component(now_ts)
     jets_component = compute_vs_baseline_component(
         conn, "jets", "aircraft_count", now_ts, JETS_FULL_SCALE_PCT, JETS_MAX_POINTS, "jets"
     )
@@ -492,21 +597,18 @@ def main():
     )
     vix_component = compute_vix_component()
 
-    score = (
-        market_component["points"]
-        + jets_component["points"]
-        + gdelt_component["points"]
-        + vix_component["points"]
-    )
-    score = round(score, 2)
+    score = pm_component["points"]
 
     components = {
-        "market_delta": market_component,
-        "jets": jets_component,
-        "gdelt": gdelt_component,
-        "vix": vix_component,
-        # Logged for comparison only; not part of `score` (see above).
-        "shadow": compute_shadow_components(conn, now_ts),
+        "version": SCORE_VERSION,
+        "pm_index": pm_component,
+        # Logged with no points: what is happening now, not a forecast.
+        "context": {
+            "jets": strip_points(jets_component),
+            "gdelt": strip_points(gdelt_component),
+            "vix": strip_points(vix_component),
+            "shadow": {k: strip_points(v) for k, v in compute_shadow_components(conn, now_ts).items()},
+        },
     }
 
     conn.execute(
@@ -532,22 +634,18 @@ def main():
     print(json.dumps(components, indent=2))
 
     if score >= ALERT_THRESHOLD:
-        lines = [f"Gulf/Hormuz risk score: {score}/100 (threshold {ALERT_THRESHOLD})", ""]
-        lines.append(
-            f"Market delta: {market_component.get('raw_avg_delta')} "
-            f"({market_component['points']}/{MARKET_DELTA_MAX_POINTS} pts)"
-        )
-        lines.append(
-            f"Gulf jets: {jets_component.get('raw_latest')} vs 7d avg "
-            f"{jets_component.get('raw_avg_7d')} ({jets_component['points']}/{JETS_MAX_POINTS} pts)"
-        )
-        lines.append(
-            f"GDELT conflict events: {gdelt_component.get('raw_latest')} vs 7d avg "
-            f"{gdelt_component.get('raw_avg_7d')} ({gdelt_component['points']}/{GDELT_MAX_POINTS} pts)"
-        )
-        lines.append(
-            f"VIX: {vix_component.get('raw_vix')} ({vix_component['points']}/{VIX_MAX_POINTS} pts)"
-        )
+        pc = pm_component
+        lines = [
+            f"Gulf escalation score: {score}/100 (alert at {ALERT_THRESHOLD}, the top 2% of days)",
+            f"3-day Polymarket escalation z = {pc.get('pm3_z')} across {pc.get('n_active')} markets; "
+            f"higher than {score}% of {pc.get('history_days')} days since {pc.get('history_from')}. "
+            f"Basis: {pc.get('basis')}.",
+            "",
+            "Context (no points):",
+            f"Gulf jets: {jets_component.get('raw_latest')} vs 7d avg {jets_component.get('raw_avg_7d')}",
+            f"GDELT conflict events: {gdelt_component.get('raw_latest')} vs 7d avg {gdelt_component.get('raw_avg_7d')}",
+            f"VIX: {vix_component.get('raw_vix')}",
+        ]
         if send_telegram_message("\n".join(lines)):
             print("Score >= threshold, Telegram alert sent.")
         else:
