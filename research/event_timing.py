@@ -252,7 +252,7 @@ def main(defn="first"):
         f"# How early does the score fire? Follow-up: Brent move = {defn}\n"
     L = [title,
          f"Generated {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC by `research/event_timing.py` "
-         ("(definitions in its docstring, fixed before the first run).\n" if defn == "first" else
+         + ("(definitions in its docstring, fixed before the first run).\n" if defn == "first" else
           "Follow-up definition chosen AFTER seeing the first results (EVENT_TIMING.md) and fixed before "
           "this run; see the docstring.\n"),
          f"Score rebuilt hour by hour as scorer.py computes it live (pm-pctl-v1), using only data available "
