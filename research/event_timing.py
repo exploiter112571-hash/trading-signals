@@ -29,8 +29,20 @@ Definitions, fixed before the first run:
 Caveats: 8 events; the 2024 events have only 30-55 days of score history
 behind them, so their percentiles are rough.
 
-Usage: python3 research/event_timing.py   (writes research/EVENT_TIMING.md;
-hourly prices are cached in research/event_timing.db)
+Follow-up definitions (added 2026-12-04 AFTER seeing the first results, and
+fixed before they were run; labelled as follow-ups in their output): the
+first definition often picked a Brent wobble days before the event, sometimes
+in the other direction. Two alternatives, nothing else changed:
+* largest: the hourly bar in the same window with the largest absolute
+  change vs the close 24 h earlier (any size).
+* from_d-1: the first hourly close >= 2% from 24 h earlier, searching only
+  from D-1 00:00 UTC to the window end.
+The score, detectors and lead are computed exactly as above.
+
+Usage: python3 research/event_timing.py [first|largest|from_d-1]
+  first (default) writes research/EVENT_TIMING.md; the follow-ups write
+  research/EVENT_TIMING_<definition>.md. Hourly prices are cached in
+  research/event_timing.db.
 """
 
 import sqlite3
@@ -164,6 +176,29 @@ def brent_onset(brent, start, end):
     return None, None
 
 
+def brent_largest(brent, start, end):
+    w = brent[(brent.index > start) & (brent.index <= end)]
+    best = (None, None)
+    for t, p in w.items():
+        prior = brent[brent.index <= t - DAY]
+        if prior.empty:
+            continue
+        ch = p / prior.iloc[-1] - 1
+        if best[1] is None or abs(ch) > abs(best[1]):
+            best = (t, ch)
+    return best
+
+
+BRENT_DEFS = {
+    "first": ("first hourly close in D-3..D+3 at least 2% away from the close 24 h earlier",
+              lambda b, d0: brent_onset(b, d0 - DAYS_BEFORE * DAY, d0 + (DAYS_AFTER + 1) * DAY)),
+    "largest": ("the hourly close in D-3..D+3 with the largest change from the close 24 h earlier",
+                lambda b, d0: brent_largest(b, d0 - DAYS_BEFORE * DAY, d0 + (DAYS_AFTER + 1) * DAY)),
+    "from_d-1": ("first hourly close in D-1..D+3 at least 2% away from the close 24 h earlier",
+                 lambda b, d0: brent_onset(b, d0 - DAY, d0 + (DAYS_AFTER + 1) * DAY)),
+}
+
+
 def first_time(series, cond):
     hit = series.index[cond.values]
     if not len(hit):
@@ -193,7 +228,9 @@ def lead_text(onset, t, at_start, brent):
     return f"{'+' if mins >= 0 else ''}{mins:,} min" + (f" ({', '.join(note)})" if note else "")
 
 
-def main():
+def main(defn="first"):
+    desc, find_move = BRENT_DEFS[defn]
+    out_path = OUT if defn == "first" else HERE / f"EVENT_TIMING_{defn}.md"
     cache = sqlite3.connect(CACHE_DB)
     cache.executescript("CREATE TABLE IF NOT EXISTS hourly (token TEXT, t INTEGER, p REAL, PRIMARY KEY (token, t));"
                         "CREATE TABLE IF NOT EXISTS fetched (token TEXT, start INTEGER, end INTEGER);")
@@ -204,19 +241,22 @@ def main():
             print(f"{day} {name}", flush=True)
             s = score_series(day, cache, tmpdir)
             d0 = int(pd.Timestamp(day).timestamp())
-            onset, ch = brent_onset(brent, d0 - DAYS_BEFORE * DAY, d0 + (DAYS_AFTER + 1) * DAY)
+            onset, ch = find_move(brent, d0)
             times = {k: first_time(s, c) for k, c in (("alert", s.score >= ALERT), ("elevated", s.score >= ELEVATED),
                                                       ("rule", s.z >= RULE_Z))}
             for k, (t, _) in times.items():
                 if t is not None and onset is not None:
                     leads[k].append((onset - t) / 60)
             rows.append((day, name, onset, ch, times, s))
-    L = ["# How early does the score fire? Lead over the Brent move\n",
+    title = "# How early does the score fire? Lead over the Brent move\n" if defn == "first" else \
+        f"# How early does the score fire? Follow-up: Brent move = {defn}\n"
+    L = [title,
          f"Generated {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC by `research/event_timing.py` "
-         "(definitions in its docstring, fixed before the first run).\n",
+         ("(definitions in its docstring, fixed before the first run).\n" if defn == "first" else
+          "Follow-up definition chosen AFTER seeing the first results (EVENT_TIMING.md) and fixed before "
+          "this run; see the docstring.\n"),
          f"Score rebuilt hour by hour as scorer.py computes it live (pm-pctl-v1), using only data available "
-         f"at each hour. Brent move = first hourly close in D-3..D+3 at least {BRENT_MOVE:.0%} away from "
-         "the close 24 h earlier. Lead = Brent move minus detector time: **positive = the detector fired "
+         f"at each hour. Brent move = {desc}. Lead = Brent move minus detector time: **positive = the detector fired "
          "first**. Resolution 1 hour (free Brent data is hourly for past events). Times UTC.\n",
          "| Event | Day | Brent move (24h change) | Alert (≥98) | Lead | Elevated (≥90) | Lead | pm3_z ≥ 1.5 | Lead | Peak score in window |",
          "|---|---|---|---|---|---|---|---|---|---|"]
@@ -226,7 +266,7 @@ def main():
             t, at_start = times[k]
             cells += [fmt_t(t), lead_text(onset, t, at_start, brent)]
         peak = s.score.max()
-        brent_cell = "none ≥ 2%" if onset is None else f"{fmt_t(onset)} ({ch:+.1%})"
+        brent_cell = "none found" if onset is None else f"{fmt_t(onset)} ({ch:+.1%})"
         L.append(f"| {name} | {day} | {brent_cell} | " + " | ".join(cells) +
                  f" | {peak:.0f} (history {int(s.n_hist.min())} d) |")
     L.append("")
@@ -241,9 +281,12 @@ def main():
           "data puts ±60 min on every lead. A lead while Brent is closed (weekends) could not be acted on "
           "in Brent until the reopen. The live alert also needs the PC to be awake."]
     text = "\n".join(L)
-    OUT.write_text(text + "\n")
+    out_path.write_text(text + "\n")
     print(text)
 
 
 if __name__ == "__main__":
-    main()
+    arg = sys.argv[1] if len(sys.argv) > 1 else "first"
+    if arg not in BRENT_DEFS:
+        sys.exit(f"definition must be one of: {', '.join(BRENT_DEFS)}")
+    main(arg)
