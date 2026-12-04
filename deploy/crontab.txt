@@ -4,7 +4,11 @@
 PIPELINE_DATA_DIR=@DATA_DIR@
 */15 * * * * @PYTHON@ @PIPELINE_DIR@/scripts/polymarket_odds.py >> @DATA_DIR@/polymarket_odds.log 2>&1 && @PYTHON@ @PIPELINE_DIR@/scripts/alerts.py >> @DATA_DIR@/alerts_stdout.log 2>&1
 17 * * * * @PYTHON@ @PIPELINE_DIR@/scripts/macro_fetch.py >> @DATA_DIR@/macro_fetch.log 2>&1
-*/15 * * * * @PYTHON@ @PIPELINE_DIR@/poller.py >> @PIPELINE_DIR@/poller.log 2>&1 && @PYTHON@ @PIPELINE_DIR@/scorer.py >> @PIPELINE_DIR@/scorer.log 2>&1
+*/15 * * * * flock -n /tmp/pipeline-poll.lock sh -c '@PYTHON@ @PIPELINE_DIR@/poller.py >> @PIPELINE_DIR@/poller.log 2>&1 && @PYTHON@ @PIPELINE_DIR@/scorer.py >> @PIPELINE_DIR@/scorer.log 2>&1'
+# On start-up: collect and score at once, then the daily signal and Brent minute archive,
+# instead of waiting for their next slot. Shares the 15-min job's lock so they never overlap.
+# (On Windows, deploy/register-startup-task.ps1 starts WSL itself at boot.)
+@reboot sleep 30 && flock -w 900 /tmp/pipeline-poll.lock sh -c '@PYTHON@ @PIPELINE_DIR@/poller.py >> @PIPELINE_DIR@/poller.log 2>&1 && @PYTHON@ @PIPELINE_DIR@/scorer.py >> @PIPELINE_DIR@/scorer.log 2>&1'; @PYTHON@ @PIPELINE_DIR@/pm_daily_signal.py >> @PIPELINE_DIR@/pm_daily_signal.log 2>&1; @PYTHON@ @PIPELINE_DIR@/alert_timing.py >> @PIPELINE_DIR@/alert_timing.log 2>&1
 5,20,35,50 * * * * @PYTHON@ @PIPELINE_DIR@/news.py >> @PIPELINE_DIR@/news.log 2>&1
 25 * * * * @PYTHON@ @PIPELINE_DIR@/stock_picks.py >> @PIPELINE_DIR@/stock_picks.log 2>&1
 # Frozen Polymarket signal (docs/SIGNAL_RULE.md): runs once per UTC day.
