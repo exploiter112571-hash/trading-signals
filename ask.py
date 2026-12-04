@@ -97,8 +97,10 @@ def build_context(question, extra_tickers=(), use_portfolio=True, portfolio_ibkr
         S["score"] = {
             "scored_at": t(ts), "score_0_100": round(score, 1),
             "score_24h_ago": round(day_ago[0][0], 1) if day_ago else None,
-            "regimes": "calm < 30 <= elevated < 60 <= high (alert)",
-            "max_points": {"market_delta": 35, "jets": 25, "gdelt": 20, "vix": 20},
+            "meaning": ("percentile: share of days since Sep 2024 with a lower 3-day signed Polymarket "
+                        "escalation index (pm3_z); components.pm_index has the live pm3_z. Context items "
+                        "(jets, gdelt, vix) carry no points: the research found they do not predict."),
+            "regimes": "calm < 90 <= elevated < 98 <= high (alert, top 2% of days)",
             "components": json.loads(comps),
         }
     s = d["score"]

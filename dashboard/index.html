@@ -120,12 +120,12 @@ td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space:
 
   <section class="card">
     <div class="chart-head">
-      <h2>Composite score</h2>
+      <h2>Escalation score</h2>
       <div class="tabs" role="group" aria-label="Time range">
         <button data-h="24">24h</button><button data-h="168" aria-pressed="true">7d</button><button data-h="720">30d</button>
       </div>
     </div>
-    <div class="chart" id="chart"><svg id="svg" role="img" aria-label="Composite score over time"></svg><div class="tip" id="tip"></div></div>
+    <div class="chart" id="chart"><svg id="svg" role="img" aria-label="Escalation score over time"></svg><div class="tip" id="tip"></div></div>
   </section>
 
   <div class="grid two">
@@ -210,11 +210,12 @@ td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space:
   </section>
 </main>
 <script>
-const MAX = {market_delta: 35, jets: 25, gdelt: 20, vix: 20};
-const LABEL = {market_delta: "Market odds", jets: "Jets", gdelt: "News volume", vix: "VIX"};
+// Score = percentile of the live 3-day Polymarket escalation index (pm3_z)
+// among all days since Sep 2024; bands kept in step with scorer.py.
 const STALE_S = {signals: 3600, odds: 3600, jets: 3600, gdelt: 3600, gdelt_v2: 3600, mil_jets: 3600,
   gnss: 3600, news: 3600, stock_picks: 3 * 3600};
-const THRESHOLD = 60;
+const THRESHOLD = 98;  // scorer.ALERT_THRESHOLD, top 2% of days
+const ELEVATED = 90;   // scorer.ELEVATED_AT, top 10% of days
 let hours = 168, data = null;
 
 const $ = id => document.getElementById(id);
@@ -230,7 +231,7 @@ function ago(ts, now) {
 }
 function regime(score) {
   if (score >= THRESHOLD) return {label: "High — alert level", color: "var(--critical)", icon: "▲"};
-  if (score >= 30) return {label: "Elevated", color: "var(--warning)", icon: "●"};
+  if (score >= ELEVATED) return {label: "Elevated", color: "var(--warning)", icon: "●"};
   return {label: "Calm", color: "var(--good)", icon: "✓"};
 }
 
@@ -243,15 +244,16 @@ function renderHero(d) {
   const h = d.history, past = h.filter(p => p[0] <= L.ts - 86400).pop();
   $("delta").textContent = past ? `${L.score - past[1] >= 0 ? "+" : ""}${(L.score - past[1]).toFixed(1)} vs 24h ago · ` : "";
   $("delta").innerHTML = esc($("delta").textContent) + (d.now - L.ts > 3600 ? `<span class="err">⚠ scored ${ago(L.ts, d.now)} — data stale</span>` : `scored ${ago(L.ts, d.now)}`);
-  const c = L.components;
-  $("meters").innerHTML = Object.keys(MAX).map(k => {
-    const p = c[k]?.points ?? 0;
-    const note = c[k]?.note ? ` title="${esc(c[k].note)}"` : "";
-    return `<div class="meter"${note}><span>${LABEL[k]}</span><div class="track"><div class="fill" style="width:${Math.max(0, p / MAX[k] * 100)}%"></div></div><span class="v">${p.toFixed(1)} / ${MAX[k]}</span></div>`;
-  }).join("");
-  const sh = c.shadow || {};
-  const parts = Object.entries(sh).map(([k, v]) => `${k} ${v.pct_above_avg != null ? pct(v.pct_above_avg, 0) + " vs 7d" : (v.note ? "(warming up)" : "")}`);
-  $("shadow").textContent = parts.length ? "Shadow signals (logged, not scored): " + parts.join(" · ") : "";
+  const c = L.components, pm = c.pm_index || {}, ctx = c.context || {};
+  const zNote = pm.note ? ` title="${esc(pm.note)}"` : ` title="${esc(pm.basis || "")}"`;
+  $("meters").innerHTML = pm.pm3_z == null
+    ? `<div class="meter"${zNote}><span>Polymarket escalation</span><span class="v">unavailable</span></div>`
+    : `<div class="meter"${zNote}><span>Polymarket escalation, 3-day z</span><div class="track"><div class="fill" style="width:${Math.max(0, Math.min(100, pm.pm3_z / (pm.z_at_alert || 3) * 100))}%"></div></div><span class="v">${pm.pm3_z.toFixed(2)} · alert at ${pm.z_at_alert}</span></div>`
+      + `<div class="muted" style="font-size:13px">Higher than ${L.score.toFixed(0)}% of ${pm.history_days} days since ${esc(pm.history_from || "")}; ${pm.n_active} active markets${pm.basis && pm.basis !== "live" ? " · " + esc(pm.basis) : ""}.</div>`;
+  const part = (k, v) => v.pct_above_avg != null ? `${k} ${pct(v.pct_above_avg, 0)} vs 7d` : (v.raw_vix != null ? `VIX ${v.raw_vix}` : (v.note ? `${k} (no reading)` : ""));
+  const parts = ["jets", "gdelt", "vix"].filter(k => ctx[k]).map(k => part(k, ctx[k]))
+    .concat(Object.entries(ctx.shadow || {}).map(([k, v]) => part(k, v))).filter(Boolean);
+  $("shadow").textContent = parts.length ? "Context, not scored: " + parts.join(" · ") : "";
 }
 
 function renderChart(d) {
@@ -264,7 +266,7 @@ function renderChart(d) {
   const y = v => pad.t + (1 - v / 100) * (H - pad.t - pad.b);
   let g = "";
   for (const v of [0, 25, 50, 75, 100]) g += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${pad.l - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--ink-3)">${v}</text>`;
-  g += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y(THRESHOLD)}" y2="${y(THRESHOLD)}" stroke="var(--critical)" stroke-dasharray="4 4"/><text x="${W - pad.r}" y="${y(THRESHOLD) - 5}" text-anchor="end" font-size="11" fill="var(--ink-2)">alert 60</text>`;
+  g += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y(THRESHOLD)}" y2="${y(THRESHOLD)}" stroke="var(--critical)" stroke-dasharray="4 4"/><text x="${W - pad.r}" y="${y(THRESHOLD) - 5}" text-anchor="end" font-size="11" fill="var(--ink-2)">alert ${THRESHOLD}</text>`;
   const span = t1 - t0, n = Math.min(5, Math.max(2, Math.floor(W / 120)));
   for (let i = 0; i <= n; i++) {
     const t = t0 + span * i / n, dt = new Date(t * 1000);
