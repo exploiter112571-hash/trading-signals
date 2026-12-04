@@ -147,7 +147,8 @@ def brent_hourly():
     s = (px.iloc[:, 0] if isinstance(px, pd.DataFrame) else px).dropna()
     s.index = s.index.tz_convert("UTC")
     # yfinance stamps the bar start; the close is known at the bar end.
-    s.index = (s.index + pd.Timedelta(hours=1)).astype("int64") // 10**9
+    # Epoch seconds whatever the index's unit (pandas 3 may store seconds, not ns).
+    s.index = ((s.index + pd.Timedelta(hours=1)) - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(seconds=1)
     return s
 
 
