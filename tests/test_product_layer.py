@@ -91,11 +91,11 @@ def test_read_csv_skips_header_and_sums(tmp_path):
 
 def test_score_stats_gaps_and_hours_above():
     start, end = 0, 6 * 3600
-    rows = [(t, 70.0 if t < 1800 else 20.0) for t in range(0, 3600, 900)] + [(5 * 3600, 25.0)]
+    rows = [(t, 99.0 if t < 1800 else 50.0) for t in range(0, 3600, 900)] + [(5 * 3600, 60.0)]
     s = brief.score_stats(rows, start, end)
     assert s["gaps"] == [(2700, 5 * 3600), (5 * 3600, end)]
     assert np.isclose(s["hours_above_alert"], 0.5)
-    assert s["max"] == 70.0 and s["last"] == 25.0
+    assert s["max"] == 99.0 and s["last"] == 60.0
 
 
 def test_is_late_uses_utc_point():

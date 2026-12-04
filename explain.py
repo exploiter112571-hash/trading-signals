@@ -98,7 +98,9 @@ def trigger_text(kind, day, conn):
                 f"escalation z = {z} (threshold 1.5). The rule goes long BNO and XLE at the next US close for "
                 f"5 trading days. Explain what drove it.")
     row = conn.execute("SELECT score FROM signals ORDER BY ts DESC LIMIT 1").fetchone()
-    return f"The composite risk score crossed the alert line (60) and is now {row[0]:.1f}. Explain what drove it."
+    return (f"The Gulf escalation score crossed the alert line (98, the top 2% of days since Sep 2024) and is "
+            f"now {row[0]:.1f}: the 3-day signed Polymarket escalation index is unusually high. Explain which "
+            f"markets drove it.")
 
 
 def build(kind, day, conn):
