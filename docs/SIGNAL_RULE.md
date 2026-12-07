@@ -55,3 +55,22 @@ may be dropped.
 `python3 track_record.py` does this and adds record coverage (days logged on
 time, late, or missing). It writes `track_record.md`, which stays local and
 untracked like `signals.db`. Its trade logic is tested in `tests/`.
+
+## Paper trading (not part of the rule)
+
+From signal day 2026-12-04, `pm_paper_trader.py` trades each fired signal on
+the IBKR **paper** account, so the record also has broker fills and costs:
+market-on-close BUY of BNO and XLE (about $10,000 each, whole shares) on the
+entry session, with a GTC stop 12% below the price when the order goes in
+attached as a child order. On the 5th session after entry it cancels the stop
+and sells the same shares market-on-close. Legs are logged in `signals.db`
+table `pm_paper_trades` (local, like `pm_signal`), including skipped and
+missed ones; `track_record.py` lists them under "Paper account fills".
+
+The stop is the one departure from the rule. It is a catastrophe stop: from
+2024-09 to 2026-12, 12% below the entry close was touched within 5 sessions
+in about 5% of BNO holds and 1% of XLE holds (a 5% stop would have been hit
+in 24% of BNO holds and changed the trade). If the PC or Gateway is off
+through the entry close, the leg is logged as missed, not entered late; a
+missed exit goes in at the next close and is flagged late. The rule's
+returns stay the record; the paper fills show it can be traded.

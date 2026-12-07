@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Paper-trade the frozen rule pm3-v1 (docs/SIGNAL_RULE.md) on the IBKR
+paper account, so the forward record has broker fills and costs next to the
+theoretical returns in track_record.py.
+
+For every signal day in signals.db pm_signal with fired = 1 (from
+PAPER_START on), the rule's trade is placed for each leg (BNO, XLE):
+
+  entry  market-on-close BUY on the first US session after the signal day,
+         with a GTC protective stop attached as a child order (so a fill is
+         never unprotected, even if this PC sleeps right after);
+  exit   on the 5th session after entry: cancel the stop, then a
+         market-on-close SELL of exactly the shares this script bought.
+
+It follows the rule, not judgement: one position at a time (a signal inside
+an open trade is logged as skipped, as track_record.py does), and if the
+entry close has already passed when the PC wakes, the leg is logged as
+missed instead of entered late. A missed exit is placed at the next close
+and flagged late. Every leg, including skipped and missed ones, is a row in
+signals.db table pm_paper_trades; nothing is deleted.
+
+Safety: paper only. It connects to the paper Gateway port and refuses to
+place anything unless every account it sees is a paper account (DU...). It
+only ever sells the shares its own orders bought (orders carry an orderRef
+"pm3-v1:<signal day>:<symbol>:<entry|stop|exit>"), so manual positions in
+the same symbols are left alone.
+
+Cron runs it every 15 minutes; with nothing to do it exits without touching
+the broker. Usage:
+    python3 pm_paper_trader.py            # act
+    python3 pm_paper_trader.py --dry-run  # connect and say what it would do
+    python3 pm_paper_trader.py --status   # print the paper ledger, no broker
+"""
+
+import math
+import os
+import sqlite3
+import sys
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+DB_PATH = os.environ.get("SIGNALS_DB", str(HERE / "signals.db"))
+
+# Must match docs/SIGNAL_RULE.md / pm_daily_signal.py (checked in tests).
+RULE_VERSION = "pm3-v1"
+HOLD_DAYS = 5
+LEGS = ["BNO", "XLE"]
+
+# Paper-trading choices (not part of the rule; see docs/SIGNAL_RULE.md).
+PAPER_START = "2026-12-04"   # first signal day the paper account trades
+NOTIONAL_PER_LEG = 10_000.0  # USD; whole shares, rounded down
+STOP_PCT = 12.0              # catastrophe stop below the reference price
+CUTOFF_MINUTES = 15          # place MOC orders at least this long before the close
+
+HOST = "127.0.0.1"
+PORT = 4002                  # IB Gateway paper API port
+CLIENT_ID = 7                # fixed, so later runs can see and cancel their own orders
+ET = ZoneInfo("America/New_York")
+
+ACTIVE = ("entry_placed", "open", "exit_placed")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS pm_paper_trades (
+    signal_day TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    rule_version TEXT NOT NULL,
+    status TEXT NOT NULL,      -- skipped, missed, entry_placed, open, exit_placed, closed, stopped, error
+    entry_due TEXT,            -- session whose close is the entry (rule)
+    exit_due TEXT,             -- HOLD_DAYS sessions after entry_due (rule)
+    qty REAL,
+    ref_price REAL,            -- last price when the entry went in (sizes the trade, sets the stop)
+    stop_price REAL,
+    entry_order_id INTEGER, stop_order_id INTEGER, exit_order_id INTEGER,
+    entry_price REAL, entry_time TEXT, entry_commission REAL,
+    exit_price REAL, exit_time TEXT, exit_commission REAL,
+    exit_placed_on TEXT,       -- ET date the exit MOC went in
+    exit_late INTEGER DEFAULT 0,
+    note TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (signal_day, symbol)
+)
+"""
+
+
+# --- trading-day logic (pure, tested) --------------------------------------
+
+def session_after(day, days, n=1):
+    """The n-th session strictly after `day` among known sessions, or None."""
+    later = [d for d in days if d > day]
+    return later[n - 1] if len(later) >= n else None
+
+
+def entry_action(signal_day, days, today, can_place):
+    """What to do with a fired signal that has no paper legs yet.
+    days: known sessions up to and including today (if today is one);
+    can_place: today is a session and the MOC cutoff has not passed.
+    Returns (action, entry_due): wait | place | missed."""
+    due = session_after(signal_day, days)
+    if due is None:
+        return "wait", None
+    if due < today or (due == today and not can_place):
+        return "missed", due
+    return "place", due
+
+
+def exit_action(exit_due, today, can_place):
+    """For an open leg: place the exit MOC on the exit session, or at the
+    first chance after it (flagged late). Returns (action, late)."""
+    if exit_due is None or exit_due > today or not can_place:
+        return "wait", False
+    return "place", exit_due < today
+
+
+def is_busy(signal_day, rows):
+    """One position at a time, as track_record.py: a signal is skipped if an
+    earlier traded (or missed) signal's exit session is after it, or that
+    exit session is not known yet."""
+    for r in rows:
+        if r["status"] == "skipped" or r["signal_day"] >= signal_day:
+            continue
+        if r["exit_due"] is None or signal_day < r["exit_due"]:
+            return True
+    return False
+
+
+def shares_for(price):
+    return math.floor(NOTIONAL_PER_LEG / price)
+
+
+def stop_for(price):
+    return round(price * (1 - STOP_PCT / 100), 2)
+
+
+def ref(signal_day, symbol, kind):
+    return f"{RULE_VERSION}:{signal_day}:{symbol}:{kind}"
+
+
+# --- ledger -----------------------------------------------------------------
+
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute(SCHEMA)
+    return conn
+
+
+def ledger(conn):
+    return [dict(r) for r in conn.execute("SELECT * FROM pm_paper_trades ORDER BY signal_day, symbol")]
+
+
+def upsert(conn, signal_day, symbol, **fields):
+    now = int(datetime.now(timezone.utc).timestamp())
+    exists = conn.execute("SELECT 1 FROM pm_paper_trades WHERE signal_day = ? AND symbol = ?",
+                          (signal_day, symbol)).fetchone()
+    if exists:
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        conn.execute(f"UPDATE pm_paper_trades SET {sets}, updated_at = ? WHERE signal_day = ? AND symbol = ?",
+                     (*fields.values(), now, signal_day, symbol))
+    else:
+        cols = ["signal_day", "symbol", "rule_version", "created_at", "updated_at", *fields]
+        conn.execute(f"INSERT INTO pm_paper_trades ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                     (signal_day, symbol, RULE_VERSION, now, now, *fields.values()))
+    conn.commit()
+
+
+def unhandled_signals(conn):
+    return [r[0] for r in conn.execute(
+        "SELECT signal_day FROM pm_signal WHERE fired = 1 AND rule_version = ? AND signal_day >= ? "
+        "AND signal_day NOT IN (SELECT signal_day FROM pm_paper_trades) ORDER BY signal_day",
+        (RULE_VERSION, PAPER_START))]
+
+
+def needs_broker(conn):
+    conn.execute("CREATE TABLE IF NOT EXISTS pm_signal (signal_day TEXT, rule_version TEXT, fired INTEGER)")
+    if unhandled_signals(conn):
+        return True
+    return conn.execute(
+        f"SELECT 1 FROM pm_paper_trades WHERE status IN ({','.join('?' * len(ACTIVE))}) "
+        "OR (status NOT IN ('skipped') AND exit_due IS NULL)", ACTIVE).fetchone() is not None
+
+
+# --- broker -----------------------------------------------------------------
+
+def notify(text):
+    print(text)
+    try:
+        from scorer import send_telegram_message
+        send_telegram_message(text)
+    except Exception as exc:
+        print(f"(Telegram not sent: {exc})")
+
+
+class Broker:
+    def __init__(self):
+        from ib_insync import IB
+        self.ib = IB()
+        self.ib.connect(HOST, PORT, clientId=CLIENT_ID, timeout=20)
+        accounts = self.ib.managedAccounts()
+        if not accounts or not all(a.startswith("DU") for a in accounts):
+            self.ib.disconnect()
+            raise SystemExit(f"refusing: not a paper account ({accounts})")
+        self.contracts = {}
+        self._fills = None
+
+    def contract(self, symbol):
+        if symbol not in self.contracts:
+            from ib_insync import Stock
+            c = Stock(symbol, "SMART", "USD")
+            self.ib.qualifyContracts(c)
+            self.contracts[symbol] = c
+        return self.contracts[symbol]
+
+    def calendar(self):
+        """(known sessions up to today, today's date ET, can_place_moc_now).
+        Past sessions from IB's daily bars, today's from its liquid hours."""
+        c = self.contract(LEGS[0])
+        bars = self.ib.reqHistoricalData(c, "", "30 D", "1 day", "TRADES", True, timeout=30)
+        days = {b.date for b in bars}
+        now = datetime.now(timezone.utc)
+        today = now.astimezone(ET).date()
+        details = self.ib.reqContractDetails(c)[0]
+        can_place = False
+        for s in details.liquidSessions():
+            if s.start.astimezone(ET).date() == today:
+                days.add(today)
+                can_place = now < s.end - timedelta(minutes=CUTOFF_MINUTES)
+        return sorted(d for d in days if d <= today), today, can_place
+
+    def price(self, symbol):
+        self.ib.reqMarketDataType(3)  # delayed is fine for sizing and the stop
+        t = self.ib.reqMktData(self.contract(symbol), "", True, False)
+        self.ib.sleep(3)
+        p = t.marketPrice()
+        if not p or math.isnan(p) or p <= 0:
+            p = t.close
+        if not p or math.isnan(p) or p <= 0:
+            raise RuntimeError(f"no price for {symbol}")
+        return float(p)
+
+    def fill(self, order_ref):
+        """(qty, avg price, time, commission) of this order's fills, or None."""
+        if self._fills is None:
+            self.ib.reqExecutions()
+            self.ib.sleep(2)
+            self._fills = self.ib.fills()
+        fs = [f for f in self._fills if f.execution.orderRef == order_ref]
+        if fs:
+            qty = sum(f.execution.shares for f in fs)
+            px = sum(f.execution.shares * f.execution.price for f in fs) / qty
+            comm = sum(f.commissionReport.commission or 0 for f in fs if f.commissionReport)
+            return qty, px, str(fs[-1].execution.time), comm
+        # Executions only go back about a day; completed orders go further.
+        for t in self.ib.reqCompletedOrders(apiOnly=True):
+            if t.order.orderRef == order_ref and t.orderStatus.filled > 0:
+                return t.orderStatus.filled, t.orderStatus.avgFillPrice, None, None
+        return None
+
+    def open_order(self, order_ref):
+        self.ib.reqOpenOrders()
+        self.ib.sleep(1)
+        for t in self.ib.openTrades():
+            if t.order.orderRef == order_ref:
+                return t
+        return None
+
+    def place_entry(self, signal_day, symbol, qty, stop_price):
+        from ib_insync import Order, StopOrder
+        c = self.contract(symbol)
+        parent = Order(orderId=self.ib.client.getReqId(), action="BUY", orderType="MOC",
+                       totalQuantity=qty, tif="DAY", transmit=False,
+                       orderRef=ref(signal_day, symbol, "entry"))
+        stop = StopOrder("SELL", qty, stop_price, orderId=self.ib.client.getReqId(),
+                         parentId=parent.orderId, tif="GTC", transmit=True,
+                         orderRef=ref(signal_day, symbol, "stop"))
+        pt = self.ib.placeOrder(c, parent)
+        st = self.ib.placeOrder(c, stop)
+        self._await(pt, st)
+        return pt, st
+
+    def place_exit(self, signal_day, symbol, qty):
+        from ib_insync import Order
+        o = Order(action="SELL", orderType="MOC", totalQuantity=qty, tif="DAY",
+                  orderRef=ref(signal_day, symbol, "exit"))
+        t = self.ib.placeOrder(self.contract(symbol), o)
+        self._await(t)
+        return t
+
+    def cancel(self, trade):
+        self.ib.cancelOrder(trade.order)
+        for _ in range(10):
+            self.ib.sleep(1)
+            if trade.orderStatus.status in ("Cancelled", "ApiCancelled", "Filled"):
+                break
+        return trade.orderStatus.status
+
+    def _await(self, *trades):
+        for _ in range(10):
+            self.ib.sleep(1)
+            if all(t.orderStatus.status in ("PreSubmitted", "Submitted", "Filled", "Cancelled",
+                                            "ApiCancelled", "Inactive") for t in trades):
+                break
+
+    @staticmethod
+    def accepted(trade):
+        return trade.orderStatus.status in ("PreSubmitted", "Submitted", "Filled")
+
+    @staticmethod
+    def why(trade):
+        return "; ".join(l.message for l in trade.log if l.message) or trade.orderStatus.status
+
+
+# --- one run ----------------------------------------------------------------
+
+def run(broker, conn, dry):
+    days, today, can_place = broker.calendar()
+    act = (lambda msg: print("[dry-run] would " + msg)) if dry else None
+    print(f"--- {datetime.now(ET):%Y-%m-%d %H:%M} ET, session day {today}, "
+          f"{'MOC window open' if can_place else 'no MOC window now'}")
+
+    # 1. Rule exit dates, once the sessions are known (missed legs too: they
+    #    still block new entries, exactly as in track_record.py).
+    for r in ledger(conn):
+        if r["status"] != "skipped" and r["exit_due"] is None and r["entry_due"]:
+            due = session_after(date.fromisoformat(r["entry_due"]), days, HOLD_DAYS)
+            if due and not dry:
+                upsert(conn, r["signal_day"], r["symbol"], exit_due=due.isoformat())
+
+    # 2. Reconcile placed orders with the broker's fills.
+    for r in ledger(conn):
+        sd, sym = r["signal_day"], r["symbol"]
+        if r["status"] == "entry_placed":
+            f = broker.fill(ref(sd, sym, "entry"))
+            if f:
+                if not dry:
+                    upsert(conn, sd, sym, status="open", qty=f[0], entry_price=f[1],
+                           entry_time=f[2], entry_commission=f[3])
+                notify(f"pm3-v1 paper: bought {f[0]:g} {sym} at {f[1]:.2f} (signal {sd}); "
+                       f"stop {r['stop_price']:.2f} GTC.")
+            elif date.fromisoformat(r["entry_due"]) < today and not broker.open_order(ref(sd, sym, "entry")):
+                if not dry:
+                    upsert(conn, sd, sym, status="error", note="entry MOC did not fill")
+                notify(f"pm3-v1 paper: entry MOC for {sym} (signal {sd}) did NOT fill. Check the account.")
+        elif r["status"] in ("open", "exit_placed"):
+            f = broker.fill(ref(sd, sym, "stop"))
+            if f:
+                if not dry:
+                    upsert(conn, sd, sym, status="stopped", exit_price=f[1], exit_time=f[2], exit_commission=f[3])
+                notify(f"pm3-v1 paper: {sym} stop hit at {f[1]:.2f} (signal {sd}).")
+                continue
+            if r["status"] == "exit_placed":
+                f = broker.fill(ref(sd, sym, "exit"))
+                if f:
+                    if not dry:
+                        upsert(conn, sd, sym, status="closed", exit_price=f[1], exit_time=f[2],
+                               exit_commission=f[3])
+                    net = (f[1] - r["entry_price"]) / r["entry_price"]
+                    notify(f"pm3-v1 paper: sold {f[0]:g} {sym} at {f[1]:.2f} (signal {sd}), "
+                           f"{net * 100:+.2f}% before commissions.")
+                elif today > date.fromisoformat(r["exit_placed_on"]) \
+                        and not broker.open_order(ref(sd, sym, "exit")):
+                    # The exit MOC went in but is gone without a fill: put
+                    # the leg back to open so the next close is tried.
+                    if not dry:
+                        upsert(conn, sd, sym, status="open", exit_late=1,
+                               note="exit MOC did not fill; retrying next close")
+                    notify(f"pm3-v1 paper: exit MOC for {sym} (signal {sd}) did not fill; retrying.")
+
+    # 3. Exits due.
+    for r in ledger(conn):
+        if r["status"] != "open":
+            continue
+        sd, sym = r["signal_day"], r["symbol"]
+        action, late = exit_action(date.fromisoformat(r["exit_due"]) if r["exit_due"] else None, today, can_place)
+        if action != "place":
+            continue
+        if dry:
+            act(f"cancel stop and place MOC SELL {r['qty']:g} {sym} (signal {sd}{', LATE' if late else ''})")
+            continue
+        stop = broker.open_order(ref(sd, sym, "stop"))
+        if stop is None or broker.cancel(stop) == "Filled":
+            f = broker.fill(ref(sd, sym, "stop"))
+            if f:
+                upsert(conn, sd, sym, status="stopped", exit_price=f[1], exit_time=f[2], exit_commission=f[3])
+                notify(f"pm3-v1 paper: {sym} stop hit at {f[1]:.2f} (signal {sd}).")
+            else:
+                # Never sell without knowing the shares are still there.
+                upsert(conn, sd, sym, status="error", note="stop order not found at exit; nothing sold")
+                notify(f"pm3-v1 paper: {sym} (signal {sd}) stop order not found at exit; "
+                       "nothing sold. Check the account by hand.")
+            continue
+        t = broker.place_exit(sd, sym, r["qty"])
+        if broker.accepted(t):
+            upsert(conn, sd, sym, status="exit_placed", exit_order_id=t.order.orderId,
+                   exit_placed_on=today.isoformat(), exit_late=int(late))
+            notify(f"pm3-v1 paper: MOC SELL {r['qty']:g} {sym} placed for today's close "
+                   f"(signal {sd}{', LATE: missed the exit session' if late else ''}).")
+        else:
+            upsert(conn, sd, sym, status="error", note=f"exit rejected: {broker.why(t)}")
+            notify(f"pm3-v1 paper: exit for {sym} (signal {sd}) REJECTED: {broker.why(t)}. "
+                   "The stop was cancelled: the position is UNPROTECTED. Check the account.")
+
+    # 4. New signals.
+    for sd in unhandled_signals(conn):
+        day = date.fromisoformat(sd)
+        if is_busy(sd, ledger(conn)):
+            if dry:
+                act(f"log signal {sd} as skipped (position open)")
+            else:
+                for sym in LEGS:
+                    upsert(conn, sd, sym, status="skipped", note="position open (one at a time)")
+                notify(f"pm3-v1 paper: signal {sd} fired while a position is open; skipped, as the rule says.")
+            continue
+        action, due = entry_action(day, days, today, can_place)
+        if action == "wait":
+            continue
+        if action == "missed":
+            if dry:
+                act(f"log signal {sd} as missed (entry close {due} passed)")
+            else:
+                for sym in LEGS:
+                    upsert(conn, sd, sym, status="missed", entry_due=due.isoformat(),
+                           note="entry close passed before the order could go in")
+                notify(f"pm3-v1 paper: signal {sd} MISSED; its entry close ({due}) passed "
+                       "before the order could go in (PC or Gateway off?).")
+            continue
+        for sym in LEGS:
+            px = broker.price(sym)
+            qty, stop_px = shares_for(px), stop_for(px)
+            if dry:
+                act(f"place MOC BUY {qty} {sym} (~{px:.2f}) with GTC stop {stop_px} (signal {sd})")
+                continue
+            pt, st = broker.place_entry(sd, sym, qty, stop_px)
+            if broker.accepted(pt) and broker.accepted(st):
+                upsert(conn, sd, sym, status="entry_placed", entry_due=due.isoformat(), qty=qty,
+                       ref_price=px, stop_price=stop_px, entry_order_id=pt.order.orderId,
+                       stop_order_id=st.order.orderId)
+                notify(f"pm3-v1 paper: MOC BUY {qty} {sym} (~{px:.2f}) for today's close, "
+                       f"stop {stop_px} GTC attached (signal {sd}, exit after {HOLD_DAYS} sessions).")
+            else:
+                for t in (pt, st):
+                    if t.orderStatus.status not in ("Cancelled", "ApiCancelled", "Inactive"):
+                        broker.cancel(t)
+                upsert(conn, sd, sym, status="error", entry_due=due.isoformat(),
+                       note=f"entry rejected: {broker.why(pt)} / {broker.why(st)}")
+                notify(f"pm3-v1 paper: entry for {sym} (signal {sd}) REJECTED: {broker.why(pt)}")
+
+
+def print_status(conn):
+    rows = ledger(conn)
+    if not rows:
+        print("No paper trades yet.")
+        return
+    for r in rows:
+        print(f"{r['signal_day']} {r['symbol']:<4} {r['status']:<12} entry {r['entry_due'] or '-'} "
+              f"exit {r['exit_due'] or '-'} qty {r['qty'] or '-'} in {r['entry_price'] or '-'} "
+              f"out {r['exit_price'] or '-'} {r['note'] or ''}")
+
+
+def main():
+    conn = db()
+    if "--status" in sys.argv:
+        return print_status(conn)
+    dry = "--dry-run" in sys.argv
+    if not dry and not needs_broker(conn):
+        return
+    try:
+        broker = Broker()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"{datetime.now().isoformat(timespec='seconds')} cannot reach IB Gateway on {HOST}:{PORT}: {exc}")
+        sys.exit(1)
+    try:
+        run(broker, conn, dry)
+    finally:
+        broker.ib.disconnect()
+
+
+if __name__ == "__main__":
+    main()
