@@ -49,7 +49,7 @@ HOLD_DAYS = 5
 LEGS = ["BNO", "XLE"]
 
 # Paper-trading choices (not part of the rule; see docs/SIGNAL_RULE.md).
-PAPER_START = "2026-12-04"   # first signal day the paper account trades
+PAPER_START = os.environ.get("PM_PAPER_START", "2026-12-04")  # first signal day the paper account trades
 NOTIONAL_PER_LEG = 10_000.0  # USD; whole shares, rounded down
 STOP_PCT = 12.0              # catastrophe stop below the reference price
 CUTOFF_MINUTES = 15          # place MOC orders at least this long before the close
@@ -332,6 +332,153 @@ class Broker:
         return "; ".join(l.message for l in trade.log if l.message) or trade.orderStatus.status
 
 
+# --- Alpaca paper (for the cloud runner: plain HTTPS, no Gateway) ----------
+
+ALPACA_TRADING = "https://paper-api.alpaca.markets"  # paper only, hard-coded
+ALPACA_DATA = "https://data.alpaca.markets"
+ALPACA_QUEUE_FROM = (19, 0)  # ET: MOC ("cls") orders after 19:00 queue for the next session's close
+ALPACA_OK = {"new", "accepted", "pending_new", "accepted_for_bidding", "held", "filled",
+             "partially_filled", "calculated", "done_for_day"}
+
+
+def alpaca_target(sessions, now_et, cutoff_minutes=CUTOFF_MINUTES):
+    """Which session's close an MOC order placed now would join, and whether
+    one can be placed now. sessions: [(date, close datetime ET)], sorted.
+    Before the cutoff on a session day: today. From 19:00 ET (or on a day
+    with no session): the next session. Between the cutoff and 19:00 on a
+    session day Alpaca rejects MOC orders: today, but not placeable."""
+    today = now_et.date()
+    todays = [c for d, c in sessions if d == today]
+    if todays and now_et.time() < datetime.min.replace(hour=ALPACA_QUEUE_FROM[0], minute=ALPACA_QUEUE_FROM[1]).time():
+        return today, now_et < todays[0] - timedelta(minutes=cutoff_minutes)
+    later = [d for d, _ in sessions if d > today]
+    return (later[0], True) if later else (today, False)
+
+
+class AlpacaBroker:
+    """Same interface as Broker, on an Alpaca *paper* account (keys in
+    ALPACA_KEY_ID / ALPACA_SECRET_KEY). Order and fill history is kept by
+    Alpaca, so fills are exact: nothing is inferred. Alpaca cannot attach a
+    stop to an MOC order, so the stop is placed on the run after the fill
+    (STOP_WITH_ENTRY False); stops only trigger in regular hours, so the
+    position is covered from the next open. Client order ids are the same
+    refs plus "#<time>", so a retried order gets a fresh id."""
+
+    STOP_WITH_ENTRY = False
+
+    def __init__(self, session=None):
+        import requests
+        self.http = session or requests.Session()
+        self.http.headers.update({"APCA-API-KEY-ID": os.environ["ALPACA_KEY_ID"],
+                                  "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET_KEY"]})
+        acct = self._get(ALPACA_TRADING + "/v2/account")
+        if acct.get("status") != "ACTIVE":
+            raise SystemExit(f"Alpaca paper account not active: {acct.get('status')}")
+        self._orders = None
+
+    def _req(self, method, url, **kw):
+        r = self.http.request(method, url, timeout=30, **kw)
+        if r.status_code == 404:
+            return None
+        if r.status_code >= 400:
+            return {"_error": f"HTTP {r.status_code}: {r.text[:200]}"}
+        return r.json() if r.content else {}
+
+    def _get(self, url, **params):
+        return self._req("GET", url, params=params)
+
+    @staticmethod
+    def _wrap(o):
+        from types import SimpleNamespace
+        if o is None or "_error" in o:
+            msg = (o or {}).get("_error", "no response")
+            return SimpleNamespace(order=SimpleNamespace(orderId=None, orderRef=None),
+                                   orderStatus=SimpleNamespace(status="rejected"),
+                                   log=[SimpleNamespace(message=msg)], raw=o or {})
+        return SimpleNamespace(order=SimpleNamespace(orderId=o["id"], orderRef=o.get("client_order_id")),
+                               orderStatus=SimpleNamespace(status=o["status"]), log=[], raw=o)
+
+    def calendar(self):
+        now_et = datetime.now(timezone.utc).astimezone(ET)
+        cal = self._get(ALPACA_TRADING + "/v2/calendar",
+                        start=(now_et.date() - timedelta(days=45)).isoformat(),
+                        end=(now_et.date() + timedelta(days=10)).isoformat())
+        sessions = [(date.fromisoformat(c["date"]),
+                     datetime.fromisoformat(f"{c['date']}T{c['close']}").replace(tzinfo=ET)) for c in cal]
+        target, can_place = alpaca_target(sessions, now_et)
+        return sorted(d for d, _ in sessions if d <= target), target, can_place
+
+    def price(self, symbol):
+        t = self._get(f"{ALPACA_DATA}/v2/stocks/{symbol}/trades/latest", feed="iex")
+        p = (t or {}).get("trade", {}).get("p")
+        if not p:
+            raise RuntimeError(f"no price for {symbol}")
+        return float(p)
+
+    def _all_orders(self):
+        if self._orders is None:
+            self._orders = self._get(ALPACA_TRADING + "/v2/orders", status="all", limit=500, direction="desc") or []
+        return self._orders
+
+    def _match(self, orders, order_ref):
+        return [o for o in orders if (o.get("client_order_id") or "").split("#")[0] == order_ref]
+
+    def fill(self, order_ref):
+        for o in self._match(self._all_orders(), order_ref):
+            if o["status"] in ("filled", "partially_filled") and float(o.get("filled_qty") or 0) > 0:
+                return float(o["filled_qty"]), float(o["filled_avg_price"]), o.get("filled_at"), 0.0
+        return None
+
+    def open_order(self, order_ref):
+        live = self._match(self._get(ALPACA_TRADING + "/v2/orders", status="open", limit=500) or [], order_ref)
+        return self._wrap(live[0]) if live else None
+
+    def position(self, symbol):
+        p = self._get(f"{ALPACA_TRADING}/v2/positions/{symbol}")
+        return float(p["qty"]) if p and "qty" in p else 0.0
+
+    def bars(self, symbol):
+        b = self._get(f"{ALPACA_DATA}/v2/stocks/{symbol}/bars", timeframe="1Day", feed="iex",
+                      start=(datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%d"))
+        return {date.fromisoformat(x["t"][:10]): (float(x["c"]), float(x["l"])) for x in (b or {}).get("bars") or []}
+
+    def _order(self, **body):
+        body["client_order_id"] = f"{body['client_order_id']}#{int(datetime.now(timezone.utc).timestamp())}"
+        self._orders = None
+        return self._wrap(self._req("POST", ALPACA_TRADING + "/v2/orders", json=body))
+
+    def place_entry(self, signal_day, symbol, qty, stop_price):
+        return self._order(symbol=symbol, qty=str(qty), side="buy", type="market", time_in_force="cls",
+                           client_order_id=ref(signal_day, symbol, "entry")), None
+
+    def place_stop(self, signal_day, symbol, qty, stop_price):
+        return self._order(symbol=symbol, qty=str(qty), side="sell", type="stop", stop_price=str(stop_price),
+                           time_in_force="gtc", client_order_id=ref(signal_day, symbol, "stop"))
+
+    def place_exit(self, signal_day, symbol, qty):
+        return self._order(symbol=symbol, qty=str(qty), side="sell", type="market", time_in_force="cls",
+                           client_order_id=ref(signal_day, symbol, "exit"))
+
+    def cancel(self, trade):
+        self._req("DELETE", f"{ALPACA_TRADING}/v2/orders/{trade.order.orderId}")
+        import time as _t
+        for _ in range(10):
+            o = self._get(f"{ALPACA_TRADING}/v2/orders/{trade.order.orderId}") or {}
+            if o.get("status") in ("canceled", "filled", "expired"):
+                break
+            _t.sleep(1)
+        self._orders = None
+        return "Filled" if o.get("status") == "filled" else o.get("status", "unknown")
+
+    @staticmethod
+    def accepted(trade):
+        return trade.orderStatus.status in ALPACA_OK
+
+    @staticmethod
+    def why(trade):
+        return "; ".join(l.message for l in trade.log if l.message) or trade.orderStatus.status
+
+
 # --- one run ----------------------------------------------------------------
 
 def run(broker, conn, dry):
@@ -364,8 +511,17 @@ def run(broker, conn, dry):
                 if not dry:
                     upsert(conn, sd, sym, status="open", qty=f[0], entry_price=f[1],
                            entry_time=f[2], entry_commission=f[3])
-                notify(f"pm3-v1 paper: bought {f[0]:g} {sym} at {f[1]:.2f} (signal {sd}); "
-                       f"stop {r['stop_price']:.2f} GTC.")
+                stop_note = f"stop {r['stop_price']:.2f} GTC."
+                if not getattr(broker, "STOP_WITH_ENTRY", True) and not dry:
+                    # Alpaca cannot attach a stop to an MOC entry: place it now.
+                    st = broker.place_stop(sd, sym, f[0], r["stop_price"])
+                    if broker.accepted(st):
+                        upsert(conn, sd, sym, stop_order_id=st.order.orderId)
+                        stop_note = f"stop {r['stop_price']:.2f} GTC placed."
+                    else:
+                        upsert(conn, sd, sym, note=f"stop rejected: {broker.why(st)}")
+                        stop_note = f"stop REJECTED ({broker.why(st)}): the position is UNPROTECTED."
+                notify(f"pm3-v1 paper: bought {f[0]:g} {sym} at {f[1]:.2f} (signal {sd}); " + stop_note)
             elif date.fromisoformat(r["entry_due"]) < today and not broker.open_order(ref(sd, sym, "entry")):
                 # The stop is a child of the entry: IBKR cancels it with an
                 # unfilled entry, so a live stop plus the shares = filled.
@@ -503,19 +659,20 @@ def run(broker, conn, dry):
                 act(f"place MOC BUY {qty} {sym} (~{px:.2f}) with GTC stop {stop_px} (signal {sd})")
                 continue
             pos_before = broker.position(sym)
-            pt, st = broker.place_entry(sd, sym, qty, stop_px)
-            if broker.accepted(pt) and broker.accepted(st):
+            pt, st = broker.place_entry(sd, sym, qty, stop_px)  # st is None if the stop comes after the fill
+            if broker.accepted(pt) and (st is None or broker.accepted(st)):
                 upsert(conn, sd, sym, status="entry_placed", entry_due=due.isoformat(), qty=qty,
                        ref_price=px, stop_price=stop_px, entry_order_id=pt.order.orderId, pos_before=pos_before,
-                       stop_order_id=st.order.orderId)
-                notify(f"pm3-v1 paper: MOC BUY {qty} {sym} (~{px:.2f}) for today's close, "
-                       f"stop {stop_px} GTC attached (signal {sd}, exit after {HOLD_DAYS} sessions).")
+                       stop_order_id=st.order.orderId if st is not None else None)
+                notify(f"pm3-v1 paper: MOC BUY {qty} {sym} (~{px:.2f}) for the {due} close, stop {stop_px} GTC "
+                       f"{'attached' if st is not None else 'to follow the fill'} "
+                       f"(signal {sd}, exit after {HOLD_DAYS} sessions).")
             else:
-                for t in (pt, st):
-                    if t.orderStatus.status not in ("Cancelled", "ApiCancelled", "Inactive"):
+                for t in (x for x in (pt, st) if x is not None):
+                    if t.orderStatus.status not in ("Cancelled", "ApiCancelled", "Inactive", "canceled", "rejected"):
                         broker.cancel(t)
                 upsert(conn, sd, sym, status="error", entry_due=due.isoformat(),
-                       note=f"entry rejected: {broker.why(pt)} / {broker.why(st)}")
+                       note=f"entry rejected: {broker.why(pt)}" + (f" / {broker.why(st)}" if st is not None else ""))
                 notify(f"pm3-v1 paper: entry for {sym} (signal {sd}) REJECTED: {broker.why(pt)}")
 
 

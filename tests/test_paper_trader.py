@@ -310,3 +310,99 @@ def test_old_ledger_gets_new_columns(tmp_path, monkeypatch):
     monkeypatch.setattr(pt, "DB_PATH", str(path))
     cols = {r[1] for r in pt.db().execute("PRAGMA table_info(pm_paper_trades)")}
     assert {"pos_before", "stop_cancelled", "inferred"} <= cols
+
+
+# --- Alpaca (cloud) ----------------------------------------------------------
+
+def test_alpaca_target_session_for_moc_orders():
+    from datetime import datetime
+    et = pt.ET
+    sessions = [(d, datetime(d.year, d.month, d.day, 16, 0, tzinfo=et)) for d in WEEKS]
+    at = lambda d, h, m=0: datetime(d.year, d.month, d.day, h, m, tzinfo=et)  # noqa: E731
+    assert pt.alpaca_target(sessions, at(WEEKS[1], 10)) == (WEEKS[1], True)    # session day, before cutoff
+    assert pt.alpaca_target(sessions, at(WEEKS[1], 15, 50)) == (WEEKS[1], False)  # cutoff .. 19:00: rejected
+    assert pt.alpaca_target(sessions, at(WEEKS[1], 19, 35)) == (WEEKS[2], True)  # evening: queues for next close
+    assert pt.alpaca_target(sessions, at(D("2027-01-09"), 19, 35)) == (WEEKS[5], True)  # Saturday -> Monday
+
+
+class FakeAlpaca(FakeBroker):
+    STOP_WITH_ENTRY = False
+
+    def place_entry(self, sd, sym, qty, stop):
+        return self._new(pt.ref(sd, sym, "entry"), qty=qty), None
+
+    def place_stop(self, sd, sym, qty, stop):
+        return self._new(pt.ref(sd, sym, "stop"), qty=qty)
+
+
+def test_alpaca_places_the_stop_after_the_fill(env):
+    conn, _ = env
+    b = FakeAlpaca()
+    b.days = WEEKS
+    fire(conn, WEEKS[0])
+    b.today = WEEKS[1]
+    pt.run(b, conn, dry=False)
+    assert b.placed == [pt.ref("2027-01-04", s, "entry") for s in pt.LEGS]  # no stop yet
+    assert legs(conn)["BNO"]["status"] == "entry_placed" and legs(conn)["BNO"]["stop_order_id"] is None
+    for s in pt.LEGS:
+        b.fills[pt.ref("2027-01-04", s, "entry")] = (166, 60.5, "t", 0.0)
+        b.open.pop(pt.ref("2027-01-04", s, "entry"))
+    b.pos = {"BNO": 166, "XLE": 166}
+    b.today = WEEKS[2]
+    pt.run(b, conn, dry=False)
+    l = legs(conn)
+    assert l["BNO"]["status"] == "open" and l["BNO"]["stop_order_id"] is not None
+    assert pt.ref("2027-01-04", "BNO", "stop") in b.open and not l["BNO"]["inferred"]
+    b.today = WEEKS[3]
+    pt.run(b, conn, dry=False)  # stop is live: nothing to do
+    assert legs(conn)["BNO"]["status"] == "open"
+
+
+class FakeAlpacaHTTP:
+    """Minimal stand-in for Alpaca's paper REST API."""
+
+    def __init__(self):
+        self.headers, self.orders, self.posted = {}, [], []
+
+    def request(self, method, url, timeout=None, params=None, json=None):
+        from types import SimpleNamespace
+        import json as j
+
+        def resp(code, body):
+            return SimpleNamespace(status_code=code, text=j.dumps(body), content=b"x", json=lambda: body)
+        if url.endswith("/v2/account"):
+            return resp(200, {"status": "ACTIVE"})
+        if url.endswith("/v2/orders") and method == "POST":
+            if json["symbol"] == "BAD":
+                return resp(422, {"message": "asset not tradable"})
+            o = dict(json, id=f"id{len(self.orders)}", status="accepted", filled_qty="0")
+            self.orders.append(o)
+            self.posted.append(json)
+            return resp(200, o)
+        if url.endswith("/v2/orders"):
+            live = [o for o in self.orders if o["status"] in ("new", "accepted")]
+            return resp(200, live if params.get("status") == "open" else self.orders)
+        if "/v2/positions/" in url:
+            return resp(404, {})
+        return resp(404, {})
+
+
+def test_alpaca_broker_ids_fills_and_rejections(monkeypatch):
+    monkeypatch.setenv("ALPACA_KEY_ID", "k")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
+    http = FakeAlpacaHTTP()
+    b = pt.AlpacaBroker(session=http)
+    t, st = b.place_entry("2027-01-04", "BNO", 166, 52.8)
+    assert st is None and b.accepted(t)
+    body = http.posted[0]
+    assert body["time_in_force"] == "cls" and body["type"] == "market" and body["qty"] == "166"
+    assert body["client_order_id"].startswith("pm3-v1:2027-01-04:BNO:entry#")
+    assert b.open_order(pt.ref("2027-01-04", "BNO", "entry")) is not None
+    assert b.fill(pt.ref("2027-01-04", "BNO", "entry")) is None
+    http.orders[0].update(status="filled", filled_qty="166", filled_avg_price="60.55", filled_at="2027-01-05T21:00:00Z")
+    b._orders = None
+    assert b.fill(pt.ref("2027-01-04", "BNO", "entry")) == (166.0, 60.55, "2027-01-05T21:00:00Z", 0.0)
+    assert b.fill(pt.ref("2027-01-04", "BNO", "exit")) is None  # refs never match each other
+    bad, _ = b.place_entry("2027-01-04", "BAD", 1, 1.0)
+    assert not b.accepted(bad) and "asset not tradable" in b.why(bad)
+    assert b.position("BNO") == 0.0
