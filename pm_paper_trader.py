@@ -371,9 +371,13 @@ class AlpacaBroker:
         self.http = session or requests.Session()
         self.http.headers.update({"APCA-API-KEY-ID": os.environ["ALPACA_KEY_ID"],
                                   "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET_KEY"]})
-        acct = self._get(ALPACA_TRADING + "/v2/account")
+        acct = self._get(ALPACA_TRADING + "/v2/account") or {"_error": "HTTP 404"}
         if acct.get("status") != "ACTIVE":
-            raise SystemExit(f"Alpaca paper account not active: {acct.get('status')}")
+            hint = ""
+            if "401" in acct.get("_error", "") or "403" in acct.get("_error", ""):
+                hint = (" -- keys refused by the PAPER endpoint: use the keys generated on the Paper "
+                        "dashboard (the key ID starts with PK), and check ID and secret are not swapped")
+            raise SystemExit(f"Alpaca paper account not usable: {acct.get('_error') or acct.get('status')}{hint}")
         self._orders = None
 
     def _req(self, method, url, **kw):
