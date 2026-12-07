@@ -43,6 +43,7 @@ def test_baseline_component_percent_above_and_cap():
 
 def test_baseline_component_refuses_stale_thin_or_missing_data():
     assert "no jets data" in comp(conn_with("jets", "aircraft_count", []))["note"]
+    assert "no jets data" in comp(sqlite3.connect(":memory:"))["note"]  # table not created yet
     stale = [(NOW - scorer.MAX_LATEST_AGE_SECONDS - 60, 100)]
     assert "stale" in comp(conn_with("jets", "aircraft_count", stale))["note"]
     thin = comp(conn_with("jets", "aircraft_count", baseline(scorer.MIN_BASELINE_SAMPLES - 1, 100, 300)))
@@ -145,12 +146,7 @@ def test_back_online_only_after_the_watchers_alert_window():
 def run_main(tmp_path, monkeypatch):
     db = tmp_path / "signals.db"
     monkeypatch.setattr(scorer, "DB_PATH", str(db))
-    import poller  # the poller runs first in the same cron line and creates its tables
-    c = sqlite3.connect(db)
-    for schema in (poller.SCHEMA, poller.JETS_SCHEMA, poller.GDELT_SCHEMA):
-        c.execute(schema)
-    c.commit()
-    c.close()
+    # A brand-new database: poller.py has not created its tables yet.
     sent, spawned = [], []
     monkeypatch.setattr(scorer, "send_telegram_message", lambda text: sent.append(text) or True)
     monkeypatch.setattr(scorer, "ping_healthcheck", lambda score: None)
