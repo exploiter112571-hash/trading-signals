@@ -77,6 +77,9 @@ CREATE TABLE IF NOT EXISTS pm_paper_trades (
     exit_price REAL, exit_time TEXT, exit_commission REAL,
     exit_placed_on TEXT,       -- ET date the exit MOC went in
     exit_late INTEGER DEFAULT 0,
+    pos_before REAL,           -- shares of this symbol held before the entry (manual positions)
+    stop_cancelled INTEGER DEFAULT 0,  -- this script cancelled the stop to exit
+    inferred TEXT,             -- which fills were inferred (no execution report), and how
     note TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -144,6 +147,11 @@ def db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute(SCHEMA)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(pm_paper_trades)")}
+    for col, typ in (("pos_before", "REAL"), ("stop_cancelled", "INTEGER DEFAULT 0"), ("inferred", "TEXT")):
+        if col not in have:  # tables created before these columns existed
+            conn.execute(f"ALTER TABLE pm_paper_trades ADD COLUMN {col} {typ}")
+    conn.commit()
     return conn
 
 
@@ -204,6 +212,7 @@ class Broker:
             raise SystemExit(f"refusing: not a paper account ({accounts})")
         self.contracts = {}
         self._fills = None
+        self._bars = {}
 
     def contract(self, symbol):
         if symbol not in self.contracts:
@@ -257,6 +266,17 @@ class Broker:
             if t.order.orderRef == order_ref and t.orderStatus.filled > 0:
                 return t.orderStatus.filled, t.orderStatus.avgFillPrice, None, None
         return None
+
+    def position(self, symbol):
+        """Shares of symbol held in the account (all sources, manual included)."""
+        return float(sum(p.position for p in self.ib.positions() if p.contract.symbol == symbol))
+
+    def bars(self, symbol):
+        """{date: (close, low)} for the last ~30 sessions (official close, regular hours)."""
+        if symbol not in self._bars:
+            b = self.ib.reqHistoricalData(self.contract(symbol), "", "30 D", "1 day", "TRADES", True, timeout=30)
+            self._bars[symbol] = {x.date: (float(x.close), float(x.low)) for x in b}
+        return self._bars[symbol]
 
     def open_order(self, order_ref):
         self.ib.reqOpenOrders()
@@ -328,9 +348,16 @@ def run(broker, conn, dry):
             if due and not dry:
                 upsert(conn, r["signal_day"], r["symbol"], exit_due=due.isoformat())
 
-    # 2. Reconcile placed orders with the broker's fills.
+    # 2. Reconcile placed orders with the broker. MOC orders fill at the US
+    #    close (05:00 Singapore time), usually while this PC is off, and a
+    #    restarted Gateway reports no executions from earlier days. So when
+    #    there is no execution report, fills are inferred from what survives
+    #    a restart (live orders and the account's position), checked against
+    #    each other, priced at the official close (what an MOC order gets) and
+    #    flagged in `inferred`.
     for r in ledger(conn):
         sd, sym = r["signal_day"], r["symbol"]
+        held = (r["pos_before"] or 0) + (r["qty"] or 0)
         if r["status"] == "entry_placed":
             f = broker.fill(ref(sd, sym, "entry"))
             if f:
@@ -340,15 +367,44 @@ def run(broker, conn, dry):
                 notify(f"pm3-v1 paper: bought {f[0]:g} {sym} at {f[1]:.2f} (signal {sd}); "
                        f"stop {r['stop_price']:.2f} GTC.")
             elif date.fromisoformat(r["entry_due"]) < today and not broker.open_order(ref(sd, sym, "entry")):
-                if not dry:
-                    upsert(conn, sd, sym, status="error", note="entry MOC did not fill")
-                notify(f"pm3-v1 paper: entry MOC for {sym} (signal {sd}) did NOT fill. Check the account.")
+                # The stop is a child of the entry: IBKR cancels it with an
+                # unfilled entry, so a live stop plus the shares = filled.
+                close = broker.bars(sym).get(date.fromisoformat(r["entry_due"]), (None,))[0]
+                if broker.open_order(ref(sd, sym, "stop")) and broker.position(sym) >= held - 1e-9 and close:
+                    if not dry:
+                        upsert(conn, sd, sym, status="open", entry_price=close, entry_time=r["entry_due"],
+                               inferred="entry: no execution report; stop live and shares held; "
+                                        "price = official close")
+                    notify(f"pm3-v1 paper: bought {r['qty']:g} {sym} at the {r['entry_due']} close, "
+                           f"{close:.2f} (signal {sd}); stop {r['stop_price']:.2f} GTC is live.")
+                else:
+                    if not dry:
+                        upsert(conn, sd, sym, status="error", note="entry MOC did not fill")
+                    notify(f"pm3-v1 paper: entry MOC for {sym} (signal {sd}) did NOT fill. Check the account.")
         elif r["status"] in ("open", "exit_placed"):
             f = broker.fill(ref(sd, sym, "stop"))
             if f:
                 if not dry:
                     upsert(conn, sd, sym, status="stopped", exit_price=f[1], exit_time=f[2], exit_commission=f[3])
                 notify(f"pm3-v1 paper: {sym} stop hit at {f[1]:.2f} (signal {sd}).")
+                continue
+            if r["status"] == "open" and not r["stop_cancelled"] and not broker.open_order(ref(sd, sym, "stop")):
+                if broker.position(sym) < held - 1e-9:
+                    # Stop gone and the shares with it: the stop was hit.
+                    lows = sorted((d, low) for d, (_, low) in broker.bars(sym).items()
+                                  if d > date.fromisoformat(r["entry_due"]) and low <= r["stop_price"])
+                    when = lows[0][0].isoformat() if lows else None
+                    if not dry:
+                        upsert(conn, sd, sym, status="stopped", exit_price=r["stop_price"], exit_time=when,
+                               inferred="stop: no execution report; stop gone and shares sold; "
+                                        "price = stop price (a gap could fill lower)")
+                    notify(f"pm3-v1 paper: {sym} stop hit (signal {sd}), about {r['stop_price']:.2f}"
+                           f"{' on ' + when if when else ''}.")
+                else:
+                    if not dry:
+                        upsert(conn, sd, sym, status="error", note="stop order missing; shares still held")
+                    notify(f"pm3-v1 paper: {sym} (signal {sd}) has NO stop order but the shares are still "
+                           "held: the position is UNPROTECTED. Check the account by hand.")
                 continue
             if r["status"] == "exit_placed":
                 f = broker.fill(ref(sd, sym, "exit"))
@@ -361,12 +417,25 @@ def run(broker, conn, dry):
                            f"{net * 100:+.2f}% before commissions.")
                 elif today > date.fromisoformat(r["exit_placed_on"]) \
                         and not broker.open_order(ref(sd, sym, "exit")):
-                    # The exit MOC went in but is gone without a fill: put
-                    # the leg back to open so the next close is tried.
-                    if not dry:
-                        upsert(conn, sd, sym, status="open", exit_late=1,
-                               note="exit MOC did not fill; retrying next close")
-                    notify(f"pm3-v1 paper: exit MOC for {sym} (signal {sd}) did not fill; retrying.")
+                    close = broker.bars(sym).get(date.fromisoformat(r["exit_placed_on"]), (None,))[0]
+                    if broker.position(sym) <= (r["pos_before"] or 0) + 1e-9 and close:
+                        if not dry:
+                            upsert(conn, sd, sym, status="closed", exit_price=close,
+                                   exit_time=r["exit_placed_on"],
+                                   inferred=((r["inferred"] + "; ") if r["inferred"] else "")
+                                   + "exit: no execution report; exit order gone and shares sold; "
+                                     "price = official close")
+                        net = (close - r["entry_price"]) / r["entry_price"]
+                        notify(f"pm3-v1 paper: sold {r['qty']:g} {sym} at the {r['exit_placed_on']} close, "
+                               f"{close:.2f} (signal {sd}), {net * 100:+.2f}% before commissions.")
+                    else:
+                        # Gone without selling: back to open (stop already
+                        # cancelled) so the next close is tried.
+                        if not dry:
+                            upsert(conn, sd, sym, status="open", exit_late=1,
+                                   note="exit MOC did not fill; retrying next close")
+                        notify(f"pm3-v1 paper: exit MOC for {sym} (signal {sd}) did not fill; retrying. "
+                               "No stop is in place until it sells.")
 
     # 3. Exits due.
     for r in ledger(conn):
@@ -379,8 +448,8 @@ def run(broker, conn, dry):
         if dry:
             act(f"cancel stop and place MOC SELL {r['qty']:g} {sym} (signal {sd}{', LATE' if late else ''})")
             continue
-        stop = broker.open_order(ref(sd, sym, "stop"))
-        if stop is None or broker.cancel(stop) == "Filled":
+        stop = None if r["stop_cancelled"] else broker.open_order(ref(sd, sym, "stop"))
+        if not r["stop_cancelled"] and (stop is None or broker.cancel(stop) == "Filled"):
             f = broker.fill(ref(sd, sym, "stop"))
             if f:
                 upsert(conn, sd, sym, status="stopped", exit_price=f[1], exit_time=f[2], exit_commission=f[3])
@@ -391,6 +460,7 @@ def run(broker, conn, dry):
                 notify(f"pm3-v1 paper: {sym} (signal {sd}) stop order not found at exit; "
                        "nothing sold. Check the account by hand.")
             continue
+        upsert(conn, sd, sym, stop_cancelled=1)
         t = broker.place_exit(sd, sym, r["qty"])
         if broker.accepted(t):
             upsert(conn, sd, sym, status="exit_placed", exit_order_id=t.order.orderId,
@@ -432,10 +502,11 @@ def run(broker, conn, dry):
             if dry:
                 act(f"place MOC BUY {qty} {sym} (~{px:.2f}) with GTC stop {stop_px} (signal {sd})")
                 continue
+            pos_before = broker.position(sym)
             pt, st = broker.place_entry(sd, sym, qty, stop_px)
             if broker.accepted(pt) and broker.accepted(st):
                 upsert(conn, sd, sym, status="entry_placed", entry_due=due.isoformat(), qty=qty,
-                       ref_price=px, stop_price=stop_px, entry_order_id=pt.order.orderId,
+                       ref_price=px, stop_price=stop_px, entry_order_id=pt.order.orderId, pos_before=pos_before,
                        stop_order_id=st.order.orderId)
                 notify(f"pm3-v1 paper: MOC BUY {qty} {sym} (~{px:.2f}) for today's close, "
                        f"stop {stop_px} GTC attached (signal {sd}, exit after {HOLD_DAYS} sessions).")
