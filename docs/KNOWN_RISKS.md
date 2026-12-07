@@ -21,6 +21,12 @@ nothing collects, nothing scores and no alerts go out.
   - Dead-man's switch: `scorer.py` updates a secret heartbeat gist after every run. A scheduled GitHub Action (`deadman.yml`) sends one Telegram message per outage once the heartbeat is 75 min old, and the scorer sends "back online" when it resumes. This covers the "PC is off, nothing runs to send the alert" case below. `HEALTHCHECK_URL` (healthchecks.io) also works as an alternative.
 - **Real fix:** move it to an always-on server or VPS.
 
+- **Added 2026-12-07: past gaps rebuilt from public history** (`recover_gaps.py`; every rebuilt slot is listed in table `recovered`):
+  - Polymarket odds: from Polymarket's own 15-minute price history; latest price at or before each slot. Validated on 1,543 real prices: median error 0.00 points, 90% within 0.5.
+  - Jets and Gulf military aircraft: from adsb.lol's public daily archive (position snapshots every 10 s) and the tar1090 aircraft database. Validated against 14 live polls on 2026-12-03: military counts match; jets run ~8% above Osiris (more when Osiris was rate-limited). The worldwide military count is left empty for rebuilt rows.
+  - GDELT 2.0: re-downloaded (exports stay online); continuous from 2026-11-07.
+  - Not rebuilt: Osiris's own news-feed counts (`gdelt` table; no history exists) and GPS integrity (`gnss`).
+
 ## 2. It depends on a fragile chain of unofficial data sources
 
 The jets and "GDELT" numbers don't come from official APIs. They come through
