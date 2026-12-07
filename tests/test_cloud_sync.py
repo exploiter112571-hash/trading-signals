@@ -29,3 +29,19 @@ def test_reports_days_where_the_copies_disagree_on_firing():
     conn.execute(cloud_sync.PM_SIGNAL_SCHEMA)
     conn.execute("INSERT INTO pm_signal VALUES ('2027-01-04', 5, 'pm3-v1', 0.0, 1.49, 40, 0)")
     assert cloud_sync.merge(conn, [row("2027-01-04", fired=1, z=1.51)]) == ([], ["2027-01-04"])
+
+
+def test_cloud_scores_fill_gaps_but_not_next_to_local_scores():
+    import json
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE signals (ts INTEGER NOT NULL, score REAL NOT NULL, components TEXT NOT NULL)")
+    conn.execute("INSERT INTO signals VALUES (10000, 50.0, '{}')")
+    pm = json.dumps({"pm3_z": 0.2, "points": 55.0})
+    rows = [{"ts": "10300", "score": "55.0", "pm_index": pm},   # laptop scored 5 min earlier: skip
+            {"ts": "20000", "score": "60.0", "pm_index": pm}]   # laptop off: import
+    assert cloud_sync.merge_scores(conn, rows, "pm-pctl-v1") == 1
+    assert cloud_sync.merge_scores(conn, rows, "pm-pctl-v1") == 0  # idempotent
+    (comps,) = conn.execute("SELECT components FROM signals WHERE ts = 20000").fetchone()
+    c = json.loads(comps)
+    assert c["source"] == "cloud" and c["context"] == {} and c["pm_index"]["pm3_z"] == 0.2
+    assert '"version": "pm-pctl-v1"' in comps  # survives scorer.archive_old_scale
