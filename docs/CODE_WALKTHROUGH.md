@@ -98,30 +98,20 @@ market delta (max 35) + jets (25) + GDELT (20) + VIX (20) = 100, alerting at
 score now"). Old rows were moved to table `signals_v0` by
 `archive_old_scale()`, so charts never mix the two scales. The component
 functions below survive because their readings are still logged as
-context. `compute_market_delta_component()` is no longer called by `main()`
-at all: it is kept only for its tests and could be removed.
+context. The old market-delta component was removed on 2026-12-07, with
+`scripts/backtest.py`, which replayed it.
 
 ### `clamp()`
 
 - Keeps a value between `lo` and `hi`. Used so each component stays inside its
   points range: never negative, never above its cap.
 
-### `compute_market_delta_component()`
-
-- For each market, takes the newest probability and the probability from about
-  24 hours ago.
-- The "24 hours ago" reading must fall between 24 and 30 hours ago
-  (`DELTA_MAX_SLACK_SECONDS`). Otherwise, after the PC sleeps for days, it
-  would silently compare against weeks-old odds.
-- Averages the changes across markets. An average rise of +20 percentage
-  points gives the full 35 points; falling odds give 0, not negative points.
-
 ### `compute_vs_baseline_component()`
 
 Used for both jets and GDELT: is the latest reading unusually high compared
 with the last 7 days?
 
-1. **Newest row.** No data → 0 points.
+1. **Newest row.** No data, or no table yet on a fresh database → 0 points.
 2. **Staleness check.** Newest row more than 45 minutes old → 0 points, so
    stale data is never scored when Osiris is down.
 3. **Baseline.** All rows from the last 7 days, *excluding* the latest one, so
@@ -179,9 +169,8 @@ minutes would be noise.
 - At 98 or more it sends the alert. Only on the run that *crosses* 98 does it
   start `explain.py` in the background, so a long spell above 98 gets one
   explanation, not one every 15 minutes.
-- It assumes `poller.py` has created its tables. It always has (same cron
-  line, runs first), but on a brand-new database `scorer.py` on its own
-  would fail.
+- It also works on a brand-new database before `poller.py` has run: the
+  missing tables read as "no data".
 
 ---
 

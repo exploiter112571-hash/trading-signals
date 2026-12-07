@@ -49,11 +49,6 @@ LIVE_PRICE_MAX_AGE_SECONDS = 2 * 60 * 60  # a "current" price older than this is
 LIVE_PRICE_WORKERS = 6
 
 LOOKBACK_DAYS = 7
-DELTA_WINDOW_SECONDS = 24 * 60 * 60
-# The "24h-ago" odds snapshot must be no older than 24h + this slack. Without
-# it, after the machine sleeps for days/weeks the delta silently compares
-# against stale odds from long ago.
-DELTA_MAX_SLACK_SECONDS = 6 * 60 * 60
 # Latest jets/gdelt row must be this fresh, else that component scores 0
 # (protects against scoring a stale reading when Osiris is down).
 MAX_LATEST_AGE_SECONDS = 45 * 60
@@ -65,14 +60,9 @@ MIN_BASELINE_SAMPLES = 16
 BASELINE_AVG_FLOOR = 1.0
 
 # --- component point caps ---
-MARKET_DELTA_MAX_POINTS = 35
 JETS_MAX_POINTS = 25
 GDELT_MAX_POINTS = 20
 VIX_MAX_POINTS = 20
-
-# Market delta of 0 -> 0 pts, +0.20 (20 percentage points, 24h) -> full points.
-# Negative deltas (probability falling) score 0, not negative.
-MARKET_DELTA_FULL_SCALE = 0.20
 
 # Percent-above-7-day-average that earns full points for jets/gdelt.
 JETS_FULL_SCALE_PCT = 1.0   # +100% above average -> full 25 pts
@@ -195,105 +185,22 @@ def back_online_message(prev_ts, now_ts):
     return f"Pipeline back online after {gap / 3600:.1f} h without data (last score {last} local)."
 
 
-# --- component: prediction-market 24h delta ---
-
+# Polymarket CLOB price history (the live pm3_z reading below).
 CLOB_HISTORY_URL = "https://clob.polymarket.com/prices-history"
 HISTORY_TIMEOUT_SECONDS = 6
-HISTORY_MAX_FAILURES = 3      # stop asking Polymarket after this many errors in one run
-FRESH_MARKET_SECONDS = 60 * 60  # only backfill markets seen in the last hour
-
-BACKFILL_SCHEMA = """
-CREATE TABLE IF NOT EXISTS odds_backfill (
-    slug TEXT NOT NULL,
-    ts INTEGER NOT NULL,          -- time of Polymarket's price point
-    yes_probability REAL NOT NULL,
-    fetched_ts INTEGER NOT NULL,
-    PRIMARY KEY (slug, ts)
-);
-CREATE TABLE IF NOT EXISTS odds_tokens (slug TEXT PRIMARY KEY, yes_token TEXT, updated_ts INTEGER);
-"""
-
-
-def backfill_old_price(conn, slug, now_ts, state):
-    """24h-old YES price for a market from Polymarket's own price history,
-    for when this PC wasn't running 24 h ago. Cached in odds_backfill (kept
-    apart from `odds`, which only holds what the poller observed)."""
-    lo, hi = now_ts - DELTA_WINDOW_SECONDS - DELTA_MAX_SLACK_SECONDS, now_ts - DELTA_WINDOW_SECONDS
-    row = conn.execute("SELECT yes_probability FROM odds_backfill WHERE slug = ? AND ts BETWEEN ? AND ? "
-                       "ORDER BY ts DESC LIMIT 1", (slug, lo, hi)).fetchone()
-    if row:
-        return row[0]
-    if state["failures"] >= HISTORY_MAX_FAILURES:
-        return None
-    tok = conn.execute("SELECT yes_token FROM odds_tokens WHERE slug = ?", (slug,)).fetchone()
-    if not tok:
-        return None
-    try:
-        resp = requests.get(CLOB_HISTORY_URL, params={"market": tok[0], "startTs": lo, "endTs": hi, "fidelity": 60},
-                            timeout=HISTORY_TIMEOUT_SECONDS)
-        resp.raise_for_status()
-        points = [pt for pt in resp.json().get("history", []) if lo <= pt["t"] <= hi]
-    except (requests.RequestException, ValueError, KeyError, TypeError):
-        state["failures"] += 1
-        return None
-    if not points:
-        return None
-    pt = max(points, key=lambda x: x["t"])
-    conn.execute("INSERT OR REPLACE INTO odds_backfill VALUES (?, ?, ?, ?)", (slug, pt["t"], float(pt["p"]), now_ts))
-    return float(pt["p"])
-
-
-def compute_market_delta_component(conn, now_ts):
-    markets = [r[0] for r in conn.execute("SELECT DISTINCT slug FROM odds")]
-    if not markets:
-        return {"raw_avg_delta": None, "points": 0, "note": "no market data"}
-    conn.executescript(BACKFILL_SCHEMA)
-    state = {"failures": 0}
-    n_backfilled = 0
-
-    deltas = []
-    for slug in markets:
-        newer = conn.execute(
-            "SELECT yes_probability FROM odds WHERE slug = ? AND ts <= ? ORDER BY ts DESC LIMIT 1",
-            (slug, now_ts),
-        ).fetchone()
-        older = conn.execute(
-            "SELECT yes_probability FROM odds WHERE slug = ? AND ts <= ? AND ts >= ? "
-            "ORDER BY ts DESC LIMIT 1",
-            (slug, now_ts - DELTA_WINDOW_SECONDS, now_ts - DELTA_WINDOW_SECONDS - DELTA_MAX_SLACK_SECONDS),
-        ).fetchone()
-        if newer and newer[0] is not None and not (older and older[0] is not None):
-            # PC was off 24 h ago: use Polymarket's history, for markets seen this hour.
-            seen = conn.execute("SELECT MAX(ts) FROM odds WHERE slug = ?", (slug,)).fetchone()[0]
-            if seen and now_ts - seen <= FRESH_MARKET_SECONDS:
-                p_old = backfill_old_price(conn, slug, now_ts, state)
-                if p_old is not None:
-                    older = (p_old,)
-                    n_backfilled += 1
-        if newer and older and newer[0] is not None and older[0] is not None:
-            deltas.append(newer[0] - older[0])
-    conn.commit()
-
-    if not deltas:
-        note = "no 24h-old pair available yet"
-        if state["failures"]:
-            note += f" (Polymarket history unreachable: {state['failures']} errors)"
-        return {"raw_avg_delta": None, "points": 0, "note": note}
-
-    avg_delta = sum(deltas) / len(deltas)
-    points = clamp(avg_delta / MARKET_DELTA_FULL_SCALE, 0, 1) * MARKET_DELTA_MAX_POINTS
-    out = {"raw_avg_delta": round(avg_delta, 4), "n_markets": len(deltas), "points": round(points, 2)}
-    if n_backfilled:
-        out["n_backfilled"] = n_backfilled  # 24h-old price taken from Polymarket's history
-    return out
 
 
 # --- component: Gulf jet count vs 7-day average ---
 
 def compute_vs_baseline_component(conn, table, value_col, now_ts, full_scale_pct, max_points, label):
-    latest_row = conn.execute(
-        f"SELECT ts, {value_col} FROM {table} ORDER BY ts DESC LIMIT 1"
-    ).fetchone()
+    try:
+        latest_row = conn.execute(
+            f"SELECT ts, {value_col} FROM {table} ORDER BY ts DESC LIMIT 1"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        # poller.py creates the table on its first run; until then (a fresh
+        # database, or scorer.py run on its own) there is simply no data.
+        latest_row = None
     if not latest_row:
         return {"raw_latest": None, "raw_avg_7d": None, "points": 0, "note": f"no {label} data"}
 

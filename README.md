@@ -120,7 +120,7 @@ The 3-day Polymarket index is frozen as the rule **pm3-v1** ([docs/SIGNAL_RULE.m
 
 **God's Eye View + direct OSINT sources:** the God's Eye View app runs locally as a service (http://localhost:4173, `deploy/systemd/gods-eye-view.service`) for a live visual of the Gulf. The poller reads its GPS-integrity data (`gnss`) and also stores real GDELT 2.0 events (`gdelt_v2`) and adsb.lol military aircraft (`mil_jets`); the scorer logs all three as shadow components that don't count toward the score yet. In a fresh clone run `python3 poller.py --backfill-gdelt 7` for the GDELT baseline. Details and further sources (incl. awesome-osint): [docs/OSINT_SOURCES.md](docs/OSINT_SOURCES.md).
 
-**Fresh clone:** `signals.db` is gitignored, so a new checkout starts empty: market_delta has no 24h-old odds and jets/gdelt have no 7-day baseline. Run `python3 import_data.py` once to seed `signals.db` from `data/` (pure Python, no `sqlite3` CLI needed; safe to re-run). The baselines then work right away. market_delta pairs odds 24–30 h old, so it only benefits if the snapshot was exported within that window; otherwise it fills in after a day of polling.
+**Fresh clone:** `signals.db` is gitignored, so a new checkout starts empty: the jets/GDELT context readings have no 7-day baseline. Run `python3 import_data.py` once to seed `signals.db` from `data/` (pure Python, no `sqlite3` CLI needed; safe to re-run). The baselines then work right away. The score itself needs `research/research.db` (built by `research/backfill_polymarket_history.py`), not the snapshot.
 
 See [`docs/CODE_WALKTHROUGH.md`](docs/CODE_WALKTHROUGH.md) for a function-by-function explanation of `poller.py` and `scorer.py`.
 See [`docs/DEVELOPMENT_HISTORY.md`](docs/DEVELOPMENT_HISTORY.md) for how the repo evolved commit by commit.
@@ -144,7 +144,7 @@ deploy/install.sh --apply              # install crontab, logrotate, systemd uni
 
 Paths are resolved at run time, so the repo can live anywhere:
 
-- `poller.py`, `scorer.py`, `scripts/backtest.py`: `signals.db` next to the code, or `$SIGNALS_DB`.
+- `poller.py`, `scorer.py`: `signals.db` next to the code, or `$SIGNALS_DB`.
 - `scripts/*` collectors: `.db`/`.log` files in `$PIPELINE_DATA_DIR` (default: your home directory).
 - Telegram: `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHANNEL` from the environment, else this repo's `.env`, else `~/ews/.env`.
 - `deploy/install.sh` fills `@PIPELINE_DIR@`, `@DATA_DIR@`, `@PYTHON@` (default `~/.venv/bin/python`), `@NODE@` (the `node` on PATH; Node 24) and `@HOME@` into the templates. Override any with env vars, e.g. `PYTHON=/usr/bin/python3 deploy/install.sh`.
