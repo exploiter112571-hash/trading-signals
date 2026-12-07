@@ -88,6 +88,18 @@ and the shares are gone, priced at the official close. Inferred fills are
 flagged in `pm_paper_trades.inferred` and have no commission. Selling the
 same symbols by hand would confuse the share checks.
 
+**Second paper account in the cloud (Alpaca).** The same code also trades an
+Alpaca *paper* account from the private cloud runner, so a fire is traded
+even when the PC stays off (`AlpacaBroker`; free, email only, no card).
+Differences: the run happens once a day around 00:35 UTC (evening in New
+York), and MOC orders placed after 19:00 ET join the next session's closing
+auction, so entries and exits go in the evening before. Alpaca cannot attach
+a stop to an MOC order, so the stop goes in on the run after the fill; stops
+only trigger in regular hours, so it covers the position from the next
+open. Fills come from Alpaca's own order history, so nothing is inferred,
+and there are no commissions. Its ledger is `record/paper_alpaca.csv` in
+the private repo; `cloud_sync.py` mirrors it into `pm_paper_trades_alpaca`.
+
 ## Where it runs
 
 From 2026-12-08 the rule runs in two places, from the same code:

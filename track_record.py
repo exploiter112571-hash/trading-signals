@@ -190,21 +190,22 @@ def main():
         else:
             lines.append("No closed trades yet.")
     lines += paper_section()
+    lines += paper_section("pm_paper_trades_alpaca", "Alpaca paper, cloud runner")
     return finish(lines)
 
 
-def paper_section():
+def paper_section(table="pm_paper_trades", title="IBKR paper, `pm_paper_trader.py`"):
     """Broker-recorded paper trades (pm_paper_trader.py): real fills and
     commissions next to the theoretical close-to-close returns above."""
     from pm_paper_trader import STOP_PCT
     conn = sqlite3.connect(DB_PATH)
-    has = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'pm_paper_trades'").fetchone()
+    has = conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone()
     rows = conn.execute(
         "SELECT signal_day, symbol, status, entry_due, qty, entry_price, entry_commission, "
-        "exit_time, exit_price, exit_commission, exit_late, note FROM pm_paper_trades "
+        f"exit_time, exit_price, exit_commission, exit_late, note FROM {table} "
         "ORDER BY signal_day, symbol").fetchall() if has else []
     conn.close()
-    out = ["", "## Paper account fills (IBKR paper, `pm_paper_trader.py`)", ""]
+    out = ["", f"## Paper account fills ({title})", ""]
     if not rows:
         return out + ["No paper trades yet."]
     out += ["| Signal day | Ticker | Status | Entry close | Shares | Entry fill | Exit fill | Commissions | Net |",
