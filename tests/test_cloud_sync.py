@@ -45,3 +45,25 @@ def test_cloud_scores_fill_gaps_but_not_next_to_local_scores():
     c = json.loads(comps)
     assert c["source"] == "cloud" and c["context"] == {} and c["pm_index"]["pm3_z"] == 0.2
     assert '"version": "pm-pctl-v1"' in comps  # survives scorer.archive_old_scale
+
+
+def test_cloud_samples_join_the_poller_tables_only_where_the_laptop_was_off():
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE jets (ts INTEGER NOT NULL, aircraft_count INTEGER)")
+    conn.execute("INSERT INTO jets VALUES (10000, 60)")
+    rows = [{"ts": "10200", "aircraft_count": "61"}, {"ts": "50000", "aircraft_count": "64"}]
+    assert cloud_sync.merge_collected(conn, "jets", rows) == 1
+    assert conn.execute("SELECT ts, aircraft_count FROM jets ORDER BY ts").fetchall() == [(10000, 60), (50000, 64)]
+    odds = [{"ts": "50000", "slug": "a", "question": "Iran?", "yes_probability": "0.2"},
+            {"ts": "50000", "slug": "b", "question": "Hormuz?", "yes_probability": ""}]
+    assert cloud_sync.merge_collected(conn, "odds", odds) == 1
+    assert conn.execute("SELECT slug, yes_probability FROM odds ORDER BY slug").fetchall() == [("a", 0.2), ("b", None)]
+    assert cloud_sync.merge_collected(conn, "odds", odds) == 0  # idempotent
+
+
+def test_alpaca_ledger_mirror_replaces_and_ignores_empty():
+    conn = sqlite3.connect(":memory:")
+    rows = [{"signal_day": "2027-01-04", "symbol": "BNO", "status": "open", "entry_price": "60.5", "note": ""}]
+    assert cloud_sync.mirror_ledger(conn, rows) == 1
+    assert cloud_sync.mirror_ledger(conn, []) == 0  # no file yet: keep what we have
+    assert conn.execute("SELECT status, entry_price, note FROM pm_paper_trades_alpaca").fetchall() == [("open", 60.5, None)]
