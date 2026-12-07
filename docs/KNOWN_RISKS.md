@@ -19,7 +19,9 @@ nothing collects, nothing scores and no alerts go out.
   - Windows idle hibernate is now off on mains power. It was set to 3 hours on AC and on battery; background cron jobs don't count as activity, so Windows hibernated mid-collection. Battery is unchanged. To restore: `powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 10800` then `powercfg.exe /setactive SCHEME_CURRENT`.
   - The market-odds component no longer reads 0 after sleep. When there is no locally collected price from 24 h ago, `scorer.py` takes it from Polymarket's own price history (`odds_backfill`, kept apart from `odds`), so the score is complete on the first run after waking.
   - Dead-man's switch: `scorer.py` updates a secret heartbeat gist after every run. A scheduled GitHub Action (`deadman.yml`) sends one Telegram message per outage once the heartbeat is 75 min old, and the scorer sends "back online" when it resumes. This covers the "PC is off, nothing runs to send the alert" case below. `HEALTHCHECK_URL` (healthchecks.io) also works as an alternative.
-- **Real fix:** move it to an always-on server or VPS.
+- **Added 2026-12-07: the forward record no longer needs the PC.** The frozen rule pm3-v1 also runs once a day on GitHub Actions in a private repo (free, no card; about 150 of the 2,000 free minutes a month). It keeps its own copy of the record, commits it daily, and sends the Telegram alert when the rule fires. `cloud_sync.py` imports any day the laptop missed into `signals.db`, so the paper trader and `track_record.py` see it. See `docs/SIGNAL_RULE.md`, "Where it runs".
+- **Still needs the PC:** the 15-minute collectors (Osiris jets and GDELT, God's Eye View GPS data), the live score, explanations (Claude runs locally), and the paper trader (IB Gateway). The research found jets and GDELT predict nothing, and the Polymarket prices the rule uses can be re-fetched later, so these gaps cost context rather than the record. A paper trade is still missed if the PC is off through the entry close.
+- **Full fix, if ever needed:** an always-on server for everything.
 
 ## 2. It depends on a fragile chain of unofficial data sources
 

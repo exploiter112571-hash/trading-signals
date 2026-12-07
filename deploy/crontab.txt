@@ -10,7 +10,9 @@ PIPELINE_DATA_DIR=@DATA_DIR@
 # Frozen Polymarket signal (docs/SIGNAL_RULE.md): runs once per UTC day.
 # Called hourly so a PC asleep at 00:30 UTC catches up on wake; the script
 # exits at once if it already ran this UTC day (works in any host timezone).
-30 * * * * @PYTHON@ @PIPELINE_DIR@/pm_daily_signal.py >> @PIPELINE_DIR@/pm_daily_signal.log 2>&1
+# cloud_sync.py first: imports days the cloud runner logged while this PC slept
+# (CLOUD_RECORD_REPO in .env; does nothing without it).
+30 * * * * @PYTHON@ @PIPELINE_DIR@/cloud_sync.py >> @PIPELINE_DIR@/cloud_sync.log 2>&1; @PYTHON@ @PIPELINE_DIR@/pm_daily_signal.py >> @PIPELINE_DIR@/pm_daily_signal.log 2>&1
 # Weekly brief: builds once per ISO week, first run from Monday 08:00 local
 # (hourly so a sleeping PC catches up on wake); sends a summary to Telegram.
 55 * * * * @PYTHON@ @PIPELINE_DIR@/brief.py >> @PIPELINE_DIR@/brief.log 2>&1

@@ -113,6 +113,17 @@ def coverage(record, px):
     return late, lag_h, missing
 
 
+def cloud_rows():
+    """Signal days imported from the cloud runner by cloud_sync.py."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return conn.execute("SELECT COUNT(*) FROM pm_signal_origin WHERE source = 'cloud'").fetchone()[0]
+    except sqlite3.OperationalError:
+        return 0
+    finally:
+        conn.close()
+
+
 def fmt_pct(x):
     return "—" if x is None or not np.isfinite(x) else f"{x * 100:+.2f}%"
 
@@ -131,12 +142,14 @@ def main():
     px = load_prices((record.index.min() - pd.Timedelta(days=7)).strftime("%Y-%m-%d"))
     late, lag_h, missing = coverage(record, px)
     first, last = record.index.min(), record.index.max()
+    n_cloud = cloud_rows()
 
     lines += ["## Coverage", "",
               f"- Signal days logged: **{len(record)}**, {first:%Y-%m-%d} to {last:%Y-%m-%d}",
               f"- Logged on time (within {ON_TIME_HOURS} h): {len(record) - len(late)}; "
               f"logged late (PC was off): {len(late)}"
               + (f" — {', '.join(d.strftime('%Y-%m-%d') for d in late)}" if len(late) else ""),
+              f"- Filled in from the cloud runner (GitHub Actions; the laptop was off): {n_cloud}",
               f"- US trading days in that span with no row: {len(missing)}"
               + (f" — {', '.join(d.strftime('%Y-%m-%d') for d in missing)}" if len(missing) else ""),
               f"- Signals fired: {int(record.fired.sum())} "
