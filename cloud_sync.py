@@ -142,6 +142,30 @@ def merge_collected(conn, table, rows):
     return n
 
 
+def mirror_ledger(conn, rows, table="pm_paper_trades_alpaca"):
+    """Replace the local copy of the cloud's Alpaca paper ledger. The cloud
+    file is the record; this copy only lets track_record.py list it."""
+    if not rows:
+        return 0
+    cols = list(rows[0])
+    conn.execute(f"DROP TABLE IF EXISTS {table}")
+    conn.execute(f"CREATE TABLE {table} ({', '.join(cols)})")
+    conn.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(cols))})",
+                     [[_value(r[c]) for c in cols] for r in rows])
+    conn.commit()
+    return len(rows)
+
+
+def _value(v):
+    """CSV text back to what SQLite stored: empty -> NULL, numbers as numbers."""
+    if v == "":
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        return v
+
+
 def main():
     from scorer import env_value
     repo = env_value("CLOUD_RECORD_REPO")
@@ -162,6 +186,10 @@ def main():
     conn = sqlite3.connect(DB_PATH)
     imported, mismatched = merge(conn, rows)
     n_scores = merge_scores(conn, score_rows, SCORE_VERSION)
+    try:
+        mirror_ledger(conn, fetch_record(repo, "record/paper_alpaca.csv"))
+    except Exception as exc:
+        print(f"{datetime.now().isoformat(timespec='seconds')} cloud paper ledger unavailable: {exc}")
     collected = {}
     for table in COLLECT:
         try:
