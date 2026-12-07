@@ -69,6 +69,13 @@ class FakeBroker:
     def __init__(self):
         self.days, self.today, self.can_place = [], None, True
         self.fills, self.open, self.placed, self.next_id = {}, {}, [], 100
+        self.pos = {}  # account position per symbol (manual shares included)
+
+    def position(self, symbol):
+        return self.pos.get(symbol, 0.0)
+
+    def bars(self, symbol):
+        return {d: (61.0, 59.0) for d in self.days}  # (official close, low)
 
     def calendar(self):
         return [d for d in self.days if d <= self.today], self.today, self.can_place
@@ -199,9 +206,10 @@ def test_exit_without_a_live_stop_never_sells(env):
     for s in pt.LEGS:
         b.fills[pt.ref("2027-01-04", s, "entry")] = (10, 60.0, "t", 1.0)
     b.open.pop(pt.ref("2027-01-04", "BNO", "stop"))  # stop vanished, no fill on record
+    b.pos = {"BNO": 10, "XLE": 10}                     # ...but the shares are still there
     b.today = WEEKS[6]
     pt.run(b, conn, dry=False)
-    assert legs(conn)["BNO"]["status"] == "error"
+    assert legs(conn)["BNO"]["status"] == "error" and "UNPROTECTED" not in (legs(conn)["BNO"]["note"] or "")
     assert pt.ref("2027-01-04", "BNO", "exit") not in b.placed
     assert legs(conn)["XLE"]["status"] == "exit_placed"
 
@@ -223,3 +231,82 @@ def test_track_record_lists_paper_fills_with_commissions(env, monkeypatch):
     text = "\n".join(tr.paper_section())
     assert "| 2027-01-04 | BNO | closed | 2027-01-05 | 100 | 60.00 | 63.00 | $2.00 | +4.97% |" in text
     assert "missed: PC off" in text
+
+
+# --- fills while the PC was off (no execution reports after a Gateway restart) ---
+
+def entered_while_off(conn, b, manual=0):
+    """Signal Mon, entry placed Tue evening (pre-market), MOC filled at Tue's
+    close while the PC was off; Wednesday the Gateway has no executions."""
+    fire(conn, WEEKS[0])
+    b.pos = {"BNO": manual, "XLE": 0}
+    b.today = WEEKS[1]
+    pt.run(b, conn, dry=False)
+    for s in pt.LEGS:
+        b.open.pop(pt.ref("2027-01-04", s, "entry"))  # filled: entry gone, child stop live
+    b.pos = {"BNO": manual + 166, "XLE": 111}
+
+
+def test_entry_fill_inferred_from_live_stop_and_position(env):
+    conn, b = env
+    entered_while_off(conn, b, manual=1)
+    b.today = WEEKS[2]
+    pt.run(b, conn, dry=False)
+    l = legs(conn)
+    assert l["BNO"]["status"] == "open" and l["BNO"]["entry_price"] == 61.0 and l["BNO"]["pos_before"] == 1
+    assert "official close" in l["BNO"]["inferred"]
+
+
+def test_unfilled_entry_is_an_error_not_a_position(env):
+    conn, b = env
+    entered_while_off(conn, b)
+    for s in pt.LEGS:
+        b.open.pop(pt.ref("2027-01-04", s, "stop"))  # IBKR cancelled the child with the parent
+    b.pos = {}
+    b.today = WEEKS[2]
+    pt.run(b, conn, dry=False)
+    assert {r["status"] for r in pt.ledger(conn)} == {"error"}
+
+
+def test_stop_hit_while_off_is_inferred(env):
+    conn, b = env
+    entered_while_off(conn, b)
+    b.today = WEEKS[2]
+    pt.run(b, conn, dry=False)
+    b.open.pop(pt.ref("2027-01-04", "BNO", "stop"))
+    b.pos["BNO"] = 0
+    b.today = WEEKS[3]
+    pt.run(b, conn, dry=False)
+    l = legs(conn)
+    assert l["BNO"]["status"] == "stopped" and l["BNO"]["exit_price"] == l["BNO"]["stop_price"]
+    assert l["XLE"]["status"] == "open"
+
+
+def test_exit_fill_inferred_and_failed_exit_retried_without_a_stop(env):
+    conn, b = env
+    entered_while_off(conn, b)
+    b.today = WEEKS[6]
+    pt.run(b, conn, dry=False)  # exit session: stops cancelled, MOC sells placed
+    assert {r["status"] for r in pt.ledger(conn)} == {"exit_placed"}
+    b.open.pop(pt.ref("2027-01-04", "BNO", "exit"))
+    b.open.pop(pt.ref("2027-01-04", "XLE", "exit"))
+    b.pos = {"BNO": 0, "XLE": 111}  # BNO sold at the close; XLE's exit did not fill
+    b.today = WEEKS[7]
+    pt.run(b, conn, dry=False)
+    l = legs(conn)
+    assert l["BNO"]["status"] == "closed" and l["BNO"]["exit_price"] == 61.0 and "exit:" in l["BNO"]["inferred"]
+    assert l["XLE"]["status"] == "exit_placed" and l["XLE"]["exit_late"] == 1  # retried at once
+    assert b.placed.count(pt.ref("2027-01-04", "XLE", "exit")) == 2
+
+
+def test_old_ledger_gets_new_columns(tmp_path, monkeypatch):
+    path = tmp_path / "old.db"
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE pm_paper_trades (signal_day TEXT NOT NULL, symbol TEXT NOT NULL, rule_version TEXT, "
+              "status TEXT, entry_due TEXT, exit_due TEXT, qty REAL, created_at INTEGER, updated_at INTEGER, "
+              "PRIMARY KEY (signal_day, symbol))")
+    c.commit()
+    c.close()
+    monkeypatch.setattr(pt, "DB_PATH", str(path))
+    cols = {r[1] for r in pt.db().execute("PRAGMA table_info(pm_paper_trades)")}
+    assert {"pos_before", "stop_cancelled", "inferred"} <= cols

@@ -75,6 +75,19 @@ through the entry close, the leg is logged as missed, not entered late; a
 missed exit goes in at the next close and is flagged late. The rule's
 returns stay the record; the paper fills show it can be traded.
 
+**When the PC is usually on (evenings in Singapore, US pre-market).** An MOC
+order placed in pre-market fills at that day's close, so the entry and the
+exit go in during the evening and fill at 05:00 Singapore time while the PC
+is off. A restarted Gateway reports no executions from earlier days, so the
+next run infers what happened from what survives a restart, cross-checked:
+an entry filled if its stop (a child order, cancelled by IBKR with an
+unfilled entry) is still live and the shares are held, priced at the official
+close; a stop was hit if it is gone and so are the shares, priced at the stop
+price (a gap through the stop would fill lower); an exit filled if the order
+and the shares are gone, priced at the official close. Inferred fills are
+flagged in `pm_paper_trades.inferred` and have no commission. Selling the
+same symbols by hand would confuse the share checks.
+
 ## Where it runs
 
 From 2026-12-08 the rule runs in two places, from the same code:
