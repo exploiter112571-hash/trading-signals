@@ -74,3 +74,23 @@ in 24% of BNO holds and changed the trade). If the PC or Gateway is off
 through the entry close, the leg is logged as missed, not entered late; a
 missed exit goes in at the next close and is flagged late. The rule's
 returns stay the record; the paper fills show it can be traded.
+
+## Where it runs
+
+From 2026-12-08 the rule runs in two places, from the same code:
+
+- **Cloud runner (canonical when the laptop is off).** A private GitHub repo
+  runs `pm_daily_signal.py` on GitHub Actions once per UTC day (slots 00:35,
+  02:35, 05:35 and 11:35 UTC; the first that works does the run, the rest exit at
+  once). The pipeline code is pinned to a commit, the record is
+  `record/pm_signal.csv` with one commit per day, and rows are never changed.
+  `research.db` lives in the Actions cache, with a seed copy for when the
+  cache is evicted. Private, so the record is still not published.
+- **The laptop**, as before, when it is awake. `cloud_sync.py` (hourly, just
+  before `pm_daily_signal.py`) imports every day the laptop has no row for,
+  keeping the cloud's `computed_at`, and notes it in `pm_signal_origin`. A
+  row the laptop already has is never replaced. If the two copies disagree on
+  whether the rule fired, it sends a Telegram message.
+
+Tested 2026-12-07: from the same inputs, the cloud runner reproduced the
+laptop's pm3_z for 2026-12-04 to 12-06 to 4 decimal places.
