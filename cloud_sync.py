@@ -15,7 +15,13 @@ record/pm_signal.csv and:
 
 The paper trader and track_record.py read pm_signal, so they see days the
 laptop slept through. No new alert is sent for an imported day: the cloud
-runner already sent it.
+runner already sent it. A fired day imported within EXPLAIN_WITHIN_DAYS
+gets its plain-English explanation now (explain.py; Claude runs here only).
+
+It also imports record/scores.csv, the live score the cloud computes every
+2 hours while this PC is off, into table signals (components marked
+"source": "cloud", no context readings), skipping any cloud row within
+OVERLAP_SECONDS of a score this machine computed itself.
 
 Cron runs it hourly just before pm_daily_signal.py. With no repo set it
 does nothing. Reads the file through the gh CLI (already logged in for the
@@ -24,6 +30,7 @@ dead-man's switch), so no extra token is needed.
 
 import csv
 import io
+import json
 import os
 import shutil
 import sqlite3
@@ -35,6 +42,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DB_PATH = os.environ.get("SIGNALS_DB", str(HERE / "signals.db"))
 RECORD_PATH = "record/pm_signal.csv"
+SCORES_PATH = "record/scores.csv"
+OVERLAP_SECONDS = 10 * 60
+EXPLAIN_WITHIN_DAYS = 3
 COLUMNS = ["signal_day", "computed_at", "rule_version", "pm_raw", "pm3_z", "n_active", "fired"]
 
 PM_SIGNAL_SCHEMA = """
@@ -52,12 +62,14 @@ CREATE TABLE IF NOT EXISTS pm_signal_origin (
 """
 
 
-def fetch_record(repo):
+def fetch_record(repo, path=RECORD_PATH):
     gh = shutil.which("gh") or str(Path.home() / ".local" / "bin" / "gh")  # cron's PATH lacks ~/.local/bin
-    p = subprocess.run([gh, "api", f"repos/{repo}/contents/{RECORD_PATH}",
+    p = subprocess.run([gh, "api", f"repos/{repo}/contents/{path}",
                         "-H", "Accept: application/vnd.github.raw"],
                        capture_output=True, text=True, timeout=60)
     if p.returncode != 0:
+        if "404" in p.stderr or "Not Found" in p.stderr:
+            return []  # file not written yet
         raise RuntimeError(p.stderr.strip()[:300])
     return list(csv.DictReader(io.StringIO(p.stdout)))
 
@@ -84,6 +96,24 @@ def merge(conn, rows):
     return imported, mismatched
 
 
+def merge_scores(conn, rows, version):
+    """Insert cloud score rows into signals, except near a local score."""
+    conn.execute("CREATE TABLE IF NOT EXISTS signals (ts INTEGER NOT NULL, score REAL NOT NULL, components TEXT NOT NULL)")
+    n = 0
+    for r in rows:
+        ts = int(r["ts"])
+        near = conn.execute("SELECT 1 FROM signals WHERE ts BETWEEN ? AND ? LIMIT 1",
+                            (ts - OVERLAP_SECONDS, ts + OVERLAP_SECONDS)).fetchone()
+        if near:
+            continue
+        comps = {"version": version, "pm_index": json.loads(r["pm_index"]), "context": {}, "source": "cloud"}
+        conn.execute("INSERT INTO signals (ts, score, components) VALUES (?, ?, ?)",
+                     (ts, float(r["score"]), json.dumps(comps)))
+        n += 1
+    conn.commit()
+    return n
+
+
 def main():
     from scorer import env_value
     repo = env_value("CLOUD_RECORD_REPO")
@@ -94,13 +124,28 @@ def main():
     except Exception as exc:
         print(f"{datetime.now().isoformat(timespec='seconds')} cloud record unavailable: {exc}")
         sys.exit(1)
+    try:
+        score_rows = fetch_record(repo, SCORES_PATH)
+    except Exception as exc:
+        print(f"{datetime.now().isoformat(timespec='seconds')} cloud scores unavailable: {exc}")
+        score_rows = []
+    import scorer
+    SCORE_VERSION = getattr(scorer, "SCORE_VERSION", "pm-pctl-v1")  # score-v2 (PR #5) defines it
     conn = sqlite3.connect(DB_PATH)
     imported, mismatched = merge(conn, rows)
+    n_scores = merge_scores(conn, score_rows, SCORE_VERSION)
     conn.close()
-    if imported or mismatched:
+    if imported or mismatched or n_scores:
         print(f"--- {datetime.now().isoformat(timespec='seconds')}")
+    if n_scores:
+        print(f"imported {n_scores} score(s) the cloud computed while this PC was off")
+    today = datetime.now(timezone.utc).date()
     for day, fired in imported:
         print(f"imported signal day {day} from the cloud record (fired={fired})")
+        if fired and (today - datetime.strptime(day, "%Y-%m-%d").date()).days <= EXPLAIN_WITHIN_DAYS:
+            from explain import spawn  # dedups per signal day itself
+            spawn("signal", "--day", day)
+            print(f"  explanation for {day} started in the background (explain.log)")
     if mismatched:
         from scorer import send_telegram_message
         text = ("pm3-v1: the laptop and cloud records DISAGREE on whether the rule fired for "

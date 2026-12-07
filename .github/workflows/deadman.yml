@@ -50,7 +50,8 @@ jobs:
           test = os.environ.get("TEST") == "true"
           if test or after <= age_min < after + window:
               text = ("[test] " if test else "") + (f"Pipeline stopped: no score for {age_min:.0f} min (last {last}, score {hb.get('score')}). "
-                      "PC asleep, off or offline: nothing is collected or alerted until it is back.")
+                      "PC asleep, off or offline. The cloud runner keeps the daily pm3-v1 signal and the score alert going; "
+                      "collectors, explanations and paper trades wait until it is back.")
               data = urllib.parse.urlencode({"chat_id": os.environ["TG_CHAT"], "text": text}).encode()
               urllib.request.urlopen(f"https://api.telegram.org/bot{os.environ['TG_TOKEN']}/sendMessage", data, timeout=20)
               print("alert sent")
