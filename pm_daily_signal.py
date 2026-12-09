@@ -96,15 +96,45 @@ def fill_daily_gaps_from_hourly():
     print(f"filled {added} missing daily point(s) from hourly data ({len(tokens)} open markets)")
 
 
+RUNS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pm_daily_runs (
+    run_date TEXT PRIMARY KEY,   -- UTC date this machine ran the daily job
+    ran_at INTEGER NOT NULL
+)
+"""
+
+
 def already_ran_today():
     """Cron calls this every hour so a PC that was asleep at 00:30 UTC still
-    gets the day's run once it wakes; only the first run per UTC day works."""
+    gets the day's run once it wakes; only the first run per UTC day works.
+
+    It checks this machine's own runs (pm_daily_runs), not pm_signal: rows
+    cloud_sync.py imports carry the cloud's computed_at, and skipping on them
+    left research.db without the day's prices, so scorer.py's live reading
+    went stale. Local pm_signal rows from before pm_daily_runs existed still
+    count."""
+    today = datetime.now(timezone.utc).date()
     conn = sqlite3.connect(DB_PATH)
     conn.execute(SCHEMA)
-    last = conn.execute("SELECT MAX(computed_at) FROM pm_signal").fetchone()[0]
+    conn.execute(RUNS_SCHEMA)
+    ran = conn.execute("SELECT 1 FROM pm_daily_runs WHERE run_date = ?", (today.isoformat(),)).fetchone()
+    has_origin = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pm_signal_origin'").fetchone()
+    last = conn.execute(
+        "SELECT MAX(computed_at) FROM pm_signal"
+        + (" WHERE signal_day NOT IN (SELECT signal_day FROM pm_signal_origin)" if has_origin else "")
+    ).fetchone()[0]
     conn.close()
-    today = datetime.now(timezone.utc).date()
-    return last is not None and datetime.fromtimestamp(last, timezone.utc).date() == today
+    return bool(ran) or (last is not None and datetime.fromtimestamp(last, timezone.utc).date() == today)
+
+
+def mark_ran_today():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(RUNS_SCHEMA)
+    now = datetime.now(timezone.utc)
+    conn.execute("INSERT OR REPLACE INTO pm_daily_runs VALUES (?, ?)", (now.date().isoformat(), int(now.timestamp())))
+    conn.commit()
+    conn.close()
 
 
 def main():
@@ -113,6 +143,7 @@ def main():
     print(f"--- {datetime.now().isoformat(timespec='seconds')}", flush=True)
     backfill.main()
     fill_daily_gaps_from_hourly()
+    mark_ran_today()  # research.db now has the day's prices, whatever gets logged below
     idx = pm_signal.build_index().dropna(subset=["pm3_z"])
     if idx.empty:
         print("no usable index day; nothing logged")
