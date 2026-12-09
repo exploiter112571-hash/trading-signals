@@ -406,3 +406,103 @@ def test_alpaca_broker_ids_fills_and_rejections(monkeypatch):
     bad, _ = b.place_entry("2027-01-04", "BAD", 1, 1.0)
     assert not b.accepted(bad) and "asset not tradable" in b.why(bad)
     assert b.position("BNO") == 0.0
+
+
+# --- risk controls ----------------------------------------------------------
+
+@pytest.fixture
+def risk(env, tmp_path, monkeypatch):
+    monkeypatch.setattr(pt, "HALT_FILE", tmp_path / "TRADING_HALTED")
+    monkeypatch.delenv("PM_TRADING_HALTED", raising=False)
+    sent = []
+    monkeypatch.setattr(pt, "notify", sent.append)
+    return (*env, sent)
+
+
+def row(**kw):
+    base = dict(signal_day="2027-01-04", symbol="BNO", status="closed", qty=100, entry_price=60.0,
+                exit_price=60.0, ref_price=60.0, entry_commission=0, exit_commission=0, pos_before=0)
+    return {**base, **kw}
+
+
+def test_realised_pnl_and_exposure():
+    rows = [row(exit_price=55.0, entry_commission=1, exit_commission=1), row(symbol="XLE", status="open")]
+    assert pt.realised_pnl(rows) == -502.0
+    assert pt.gross_exposure(rows) == 6000.0
+
+
+def test_size_limits():
+    assert pt.entry_problem([], 166, 60.0) is None
+    assert "leg size" in pt.entry_problem([], 1000, 60.0)
+    assert "size" in pt.entry_problem([], 0, 60.0)
+    full = [row(status="open", qty=166), row(symbol="XLE", status="open", qty=111, entry_price=90.0)]
+    assert "gross exposure" in pt.entry_problem(full, 166, 60.0)
+
+
+def test_kill_switch_blocks_entries_but_not_exits(risk):
+    conn, b, sent = risk
+    fire(conn, WEEKS[0])
+    pt.HALT_FILE.write_text("testing")
+    b.today = WEEKS[1]
+    pt.run(b, conn, False)
+    assert b.placed == []
+    assert {r["status"] for r in legs(conn).values()} == {"skipped"}
+    assert any("NOT traded" in m for m in sent)
+
+
+def test_loss_limit_halts_new_entries(risk, monkeypatch):
+    conn, b, sent = risk
+    monkeypatch.setattr(pt, "LOSS_LIMIT", 1000.0)
+    pt.upsert(conn, "2026-12-01", "BNO", status="stopped", qty=100, entry_price=60.0, exit_price=48.0,
+              entry_due="2026-12-02", exit_due="2026-12-09")
+    assert "loss limit" in pt.halt_reason(pt.ledger(conn))
+    fire(conn, WEEKS[0])
+    b.today = WEEKS[1]
+    pt.run(b, conn, False)
+    assert b.placed == []
+
+
+def test_oversized_leg_is_blocked(risk, monkeypatch):
+    conn, b, sent = risk
+    monkeypatch.setattr(pt, "MAX_LEG_NOTIONAL", 9975.0)  # BNO leg 9,960 USD, XLE 9,990
+    fire(conn, WEEKS[0])
+    b.today = WEEKS[1]
+    pt.run(b, conn, False)
+    assert legs(conn)["XLE"]["status"] == "skipped" and legs(conn)["BNO"]["status"] == "entry_placed"
+
+
+def test_no_second_entry_if_one_is_already_at_the_broker(risk):
+    conn, b, sent = risk
+    fire(conn, WEEKS[0])
+    b.today = WEEKS[1]
+    b._new(pt.ref("2027-01-04", "BNO", "entry"))  # placed by a run that died before recording it
+    pt.run(b, conn, False)
+    assert b.placed.count(pt.ref("2027-01-04", "BNO", "entry")) == 1
+    assert legs(conn)["BNO"]["status"] == "error"
+
+
+def test_position_mismatch_alerts_once_a_day(risk):
+    conn, b, sent = risk
+    pt.upsert(conn, "2027-01-04", "BNO", status="open", qty=166, pos_before=0, entry_price=60.0,
+              stop_price=52.8, entry_due="2027-01-05", exit_due="2027-01-12")
+    b._new(pt.ref("2027-01-04", "BNO", "stop"))
+    b.pos["BNO"] = 332.0  # a duplicate fill
+    b.today = WEEKS[2]
+    pt.run(b, conn, False)
+    pt.run(b, conn, False)
+    assert sum("expects 166 shares" in m for m in sent) == 1
+
+
+def test_gateway_down_alerts_after_a_while(risk, monkeypatch):
+    conn, b, sent = risk
+    fire(conn, WEEKS[0])
+    monkeypatch.setattr(pt, "Broker", lambda: (_ for _ in ()).throw(ConnectionRefusedError("refused")))
+    monkeypatch.setattr(sys, "argv", ["pm_paper_trader.py"])
+    monkeypatch.setattr(pt, "db", lambda: conn)
+    with pytest.raises(SystemExit):
+        pt.main()
+    assert not any("unreachable" in m for m in sent)
+    pt.state_set(conn, "gateway_down_since", 1)  # down for ages
+    with pytest.raises(SystemExit):
+        pt.main()
+    assert any("unreachable" in m for m in sent)
