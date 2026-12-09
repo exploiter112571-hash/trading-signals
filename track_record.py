@@ -176,7 +176,39 @@ def main():
                           "The backtest's p ≈ 0.1 came from 7 out-of-sample trades."]
         else:
             lines.append("No closed trades yet.")
+    lines += paper_section()
+    lines += paper_section("pm_paper_trades_alpaca", "Alpaca paper, cloud runner")
     return finish(lines)
+
+
+def paper_section(table="pm_paper_trades", title="IBKR paper, `pm_paper_trader.py`"):
+    """Broker-recorded paper trades (pm_paper_trader.py): real fills and
+    commissions next to the theoretical close-to-close returns above."""
+    from pm_paper_trader import STOP_PCT
+    conn = sqlite3.connect(DB_PATH)
+    has = conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone()
+    rows = conn.execute(
+        "SELECT signal_day, symbol, status, entry_due, qty, entry_price, entry_commission, "
+        f"exit_time, exit_price, exit_commission, exit_late, note FROM {table} "
+        "ORDER BY signal_day, symbol").fetchall() if has else []
+    conn.close()
+    out = ["", f"## Paper account fills ({title})", ""]
+    if not rows:
+        return out + ["No paper trades yet."]
+    out += ["| Signal day | Ticker | Status | Entry close | Shares | Entry fill | Exit fill | Commissions | Net |",
+            "|---|---|---|---|---|---|---|---|---|"]
+    for sd, sym, status, entry_due, qty, ep, ec, _, xp, xc, late, note in rows:
+        net = None
+        if ep and xp and qty:
+            net = ((xp - ep) * qty - (ec or 0) - (xc or 0)) / (ep * qty)
+        st = status + (" (late exit)" if late else "") + (f": {note}" if status in ("error", "missed") and note else "")
+        comm = (ec or 0) + (xc or 0)
+        out.append(f"| {sd} | {sym} | {st} | {entry_due or '—'} | {qty or 0:g} | "
+                   f"{'—' if ep is None else f'{ep:.2f}'} | {'—' if xp is None else f'{xp:.2f}'} | "
+                   f"{'—' if not comm else f'${comm:.2f}'} | {fmt_pct(net)} |")
+    return out + ["", "Paper fills differ from the rule's returns by fill prices, actual commissions "
+                  f"and the {STOP_PCT:g}% catastrophe stop. The rule's figures above are the record; "
+                  "these show it can be traded at those closes."]
 
 
 def finish(lines):
