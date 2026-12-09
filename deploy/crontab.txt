@@ -4,7 +4,11 @@
 PIPELINE_DATA_DIR=@DATA_DIR@
 */15 * * * * @PYTHON@ @PIPELINE_DIR@/scripts/polymarket_odds.py >> @DATA_DIR@/polymarket_odds.log 2>&1 && @PYTHON@ @PIPELINE_DIR@/scripts/alerts.py >> @DATA_DIR@/alerts_stdout.log 2>&1
 17 * * * * @PYTHON@ @PIPELINE_DIR@/scripts/macro_fetch.py >> @DATA_DIR@/macro_fetch.log 2>&1
-*/15 * * * * @PYTHON@ @PIPELINE_DIR@/poller.py >> @PIPELINE_DIR@/poller.log 2>&1 && @PYTHON@ @PIPELINE_DIR@/scorer.py >> @PIPELINE_DIR@/scorer.log 2>&1
+*/15 * * * * flock -n /tmp/pipeline-poll.lock sh -c '@PYTHON@ @PIPELINE_DIR@/poller.py >> @PIPELINE_DIR@/poller.log 2>&1 && @PYTHON@ @PIPELINE_DIR@/scorer.py >> @PIPELINE_DIR@/scorer.log 2>&1'
+# On start-up: collect and score at once, then the daily signal and Brent minute archive,
+# instead of waiting for their next slot. Shares the 15-min job's lock so they never overlap.
+# (On Windows, deploy/register-startup-task.ps1 starts WSL itself at boot.)
+@reboot sleep 30 && flock -w 900 /tmp/pipeline-poll.lock sh -c '@PYTHON@ @PIPELINE_DIR@/poller.py >> @PIPELINE_DIR@/poller.log 2>&1 && @PYTHON@ @PIPELINE_DIR@/scorer.py >> @PIPELINE_DIR@/scorer.log 2>&1'; @PYTHON@ @PIPELINE_DIR@/cloud_sync.py >> @PIPELINE_DIR@/cloud_sync.log 2>&1; @PYTHON@ @PIPELINE_DIR@/pm_daily_signal.py >> @PIPELINE_DIR@/pm_daily_signal.log 2>&1; @PYTHON@ @PIPELINE_DIR@/alert_timing.py >> @PIPELINE_DIR@/alert_timing.log 2>&1
 5,20,35,50 * * * * @PYTHON@ @PIPELINE_DIR@/news.py >> @PIPELINE_DIR@/news.log 2>&1
 25 * * * * @PYTHON@ @PIPELINE_DIR@/stock_picks.py >> @PIPELINE_DIR@/stock_picks.log 2>&1
 # Frozen Polymarket signal (docs/SIGNAL_RULE.md): runs once per UTC day.
@@ -19,6 +23,9 @@ PIPELINE_DATA_DIR=@DATA_DIR@
 # Weekly brief: builds once per ISO week, first run from Monday 08:00 local
 # (hourly so a sleeping PC catches up on wake); sends a summary to Telegram.
 55 * * * * @PYTHON@ @PIPELINE_DIR@/brief.py >> @PIPELINE_DIR@/brief.log 2>&1
+# Brent 1-minute archive + minute-level lead of each score crossing (alert_timing.py);
+# hourly, and the 7-day lookback covers a sleeping PC.
+48 * * * * @PYTHON@ @PIPELINE_DIR@/alert_timing.py >> @PIPELINE_DIR@/alert_timing.log 2>&1
 # Insider trades (SEC Form 4) for the watchlist; once a day, hourly so a sleeping PC catches up.
 10 * * * * @PYTHON@ @PIPELINE_DIR@/insiders.py --quiet >> @PIPELINE_DIR@/insiders.log 2>&1
 # Weekly CSV snapshot of the collectors' data pushed to main (data/ only; the live
