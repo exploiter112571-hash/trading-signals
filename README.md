@@ -17,6 +17,7 @@ Monitor-and-alert pipeline for Gulf/Hormuz geopolitical risk. **This does not pl
 
   Every run is logged to the `signals` table (`ts`, `score`, `components` as JSON). If score >= 98, sends a Telegram message with the breakdown.
 
+- **`alert_timing.py`** — hourly (:48). Archives Brent 1-minute bars (free data only reaches back 7 days) into `brent_1m`. For every score crossing of 90 or 98, once 72 h have passed it records in `alert_timing` how many minutes the crossing came before (+) or after (−) the Brent move, using the first ≥2% 24h move and the largest move in the ±72 h window. `--report` prints them. Past events can only be timed to the hour: see [research/EVENT_TIMING.md](research/EVENT_TIMING.md).
 - **`news.py`** — every 15 minutes (:05/:20/:35/:50). Pulls headlines from Google News (one Hormuz/Gulf/Iran/Brent query), BBC Middle East, Al Jazeera and OilPrice.com RSS, scores each title by weighted keywords (Hormuz, tanker, IRGC, missile, Brent, …) and keeps relevant ones in the `news` table (30 days). Context only; not part of the score.
 
 - **`stock_picks.py`** — hourly (:25). A rule-based screen, **not investment advice and never places orders**. Combines the score regime (calm < 90 ≤ elevated < 98 ≤ high; rising/falling = ±20 points in 24h) and its 24h trend with each ticker's momentum (5d/20d return, close vs 50-day SMA, via yfinance) over a fixed watchlist:

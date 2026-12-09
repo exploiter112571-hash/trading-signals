@@ -23,6 +23,12 @@ nothing collects, nothing scores and no alerts go out.
 - **Still needs the PC:** the 15-minute collectors (Osiris jets and GDELT, God's Eye View GPS data), the live score, explanations (Claude runs locally), and the paper trader (IB Gateway). The research found jets and GDELT predict nothing, and the Polymarket prices the rule uses can be re-fetched later, so these gaps cost context rather than the record. A paper trade is still missed if the PC is off through the entry close.
 - **Full fix, if ever needed:** an always-on server for everything.
 
+- **Added 2026-12-07: past gaps rebuilt from public history** (`recover_gaps.py`; every rebuilt slot is listed in table `recovered`):
+  - Polymarket odds: from Polymarket's own 15-minute price history; latest price at or before each slot. Validated on 1,543 real prices: median error 0.00 points, 90% within 0.5.
+  - Jets and Gulf military aircraft: from adsb.lol's public daily archive (position snapshots every 10 s) and the tar1090 aircraft database. Validated against 14 live polls on 2026-12-03: military counts match; jets run ~8% above Osiris (more when Osiris was rate-limited). The worldwide military count is left empty for rebuilt rows.
+  - GDELT 2.0: re-downloaded (exports stay online); continuous from 2026-11-07.
+  - Not rebuilt: Osiris's own news-feed counts (`gdelt` table; no history exists) and GPS integrity (`gnss`).
+
 ## 2. It depends on a fragile chain of unofficial data sources
 
 The jets and "GDELT" numbers don't come from official APIs. They come through
