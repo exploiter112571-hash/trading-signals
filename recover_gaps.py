@@ -227,32 +227,62 @@ def decode_heatmap(raw):
 
 
 class _Parts:
-    """Read a day's split archive (.tar.aa, .tar.ab, ...) as one stream."""
+    """Read a day's split archive (.tar.aa, .tar.ab, ...) as one stream. A
+    dropped or stalled connection is resumed where it stopped (HTTP Range),
+    up to RETRIES times per part, instead of ending the run."""
 
-    def __init__(self, urls):
+    RETRIES = 5
+
+    def __init__(self, urls, get=None):
         self.urls, self.resp = list(urls), None
+        self.url, self.offset, self.tries = None, 0, 0
+        self.get = get or (lambda url, headers: requests.get(url, stream=True, timeout=60, headers=headers))
         self.t0, self.bytes = time.time(), 0
+
+    def _open(self):
+        headers = {"Range": f"bytes={self.offset}-"} if self.offset else {}
+        self.resp = self.get(self.url, headers)
+        if self.resp.status_code not in (200, 206) or (self.offset and self.resp.status_code != 206):
+            self.resp.close()
+            self.resp = None
+            return False
+        self.resp.raw.decode_content = True
+        return True
 
     def read(self, n=-1):
         while True:
             if self.resp is None:
-                if not self.urls:
+                if self.url is None:
+                    if not self.urls:
+                        return b""
+                    self.url, self.offset, self.tries = self.urls.pop(0), 0, 0
+                if not self._open():
+                    if self.offset:  # a resume the server refused: give up loudly
+                        raise IOError(f"cannot resume {self.url} at byte {self.offset}")
+                    self.url, self.urls = None, []  # no such part: the archive ends here
                     return b""
-                self.resp = requests.get(self.urls.pop(0), stream=True, timeout=60)
-                if self.resp.status_code != 200:
-                    self.resp.close()
-                    self.resp, self.urls = None, []
-                    return b""
-                self.resp.raw.decode_content = True
-            chunk = self.resp.raw.read(n if n and n > 0 else 1 << 20)
+            try:
+                chunk = self.resp.raw.read(n if n and n > 0 else 1 << 20)
+            except (requests.exceptions.RequestException, OSError,
+                    __import__("urllib3").exceptions.HTTPError) as exc:
+                self.resp.close()
+                self.resp = None
+                self.tries += 1
+                if self.tries > self.RETRIES:
+                    raise
+                print(f"    {exc.__class__.__name__} at byte {self.offset} of {self.url.rsplit('/', 1)[-1]}; "
+                      f"resuming (try {self.tries} of {self.RETRIES})", flush=True)
+                time.sleep(min(60, 5 * 2 ** self.tries))
+                continue
             if chunk:
+                self.offset += len(chunk)
                 self.bytes += len(chunk)
                 ahead = self.bytes / (DOWNLOAD_MBPS * 1e6) - (time.time() - self.t0)
                 if ahead > 0:
                     time.sleep(ahead)  # stay under the bandwidth cap
                 return chunk
             self.resp.close()
-            self.resp = None
+            self.resp, self.url = None, None
 
     def close(self):
         if self.resp is not None:
@@ -340,7 +370,7 @@ def recover_aircraft(conn, max_days=None):
                              "'adsb.lol globe_history heatmap + tar1090-db', ?)", (t, now))
                 n["mil_jets"] += 1
         conn.commit()
-        print(f"  {day}: {n['jets']} jets, {n['mil_jets']} mil_jets slots ({time.time() - t0:.0f} s)")
+        print(f"  {day}: {n['jets']} jets, {n['mil_jets']} mil_jets slots ({time.time() - t0:.0f} s)", flush=True)
 
 
 def validate_aircraft(conn, day):

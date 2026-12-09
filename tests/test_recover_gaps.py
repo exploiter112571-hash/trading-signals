@@ -50,3 +50,40 @@ def test_aircraft_at_counts_distinct_gulf_aircraft_seen_in_the_last_minute():
     mil = {0x3, 0x9}
     assert rg.aircraft_at(s, t, mil) == (3, 1, 2)  # Gulf {2,3,4}; Gulf military {3}; military anywhere {3,9}
     assert rg.aircraft_at(s, t - 200, mil) is None
+
+
+def test_archive_download_resumes_after_a_dropped_connection(monkeypatch):
+    import requests as rq
+    monkeypatch.setattr(rg.time, "sleep", lambda s: None)
+    data = {"u.aa": b"0123456789", "u.ab": b"abcdef"}
+    calls = []
+
+    class Raw:
+        def __init__(self, body, fail_at):
+            self.body, self.pos, self.fail_at = body, 0, fail_at
+
+        def read(self, n):
+            if self.fail_at is not None and self.pos >= self.fail_at:
+                raise rq.exceptions.ConnectionError("dropped")
+            out = self.body[self.pos:self.pos + 4]
+            self.pos += len(out)
+            return out
+
+    class Resp:
+        def __init__(self, url, headers):
+            start = int(headers["Range"][6:-1]) if headers else 0
+            calls.append((url, start))
+            self.status_code = 206 if headers else (200 if url in data else 404)
+            # the first connection to u.aa drops after 4 bytes
+            fail = 4 if url == "u.aa" and len(calls) == 1 else None
+            self.raw = Raw(data.get(url, b"")[start:], fail)
+
+        def close(self):
+            pass
+
+    p = rg._Parts(["u.aa", "u.ab", "u.ac"], get=Resp)
+    got = b""
+    while (c := p.read()):
+        got += c
+    assert got == b"0123456789abcdef"
+    assert ("u.aa", 4) in calls  # resumed at the byte where it dropped
