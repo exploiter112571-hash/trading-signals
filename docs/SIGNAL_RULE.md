@@ -75,3 +75,47 @@ From 2026-12-08 the rule runs in two places, from the same code:
 
 Tested 2026-12-07: from the same inputs, the cloud runner reproduced the
 laptop's pm3_z for 2026-12-04 to 12-06 to 4 decimal places.
+
+## Paper trading (not part of the rule)
+
+From signal day 2026-12-04, `pm_paper_trader.py` trades each fired signal on
+the IBKR **paper** account, so the record also has broker fills and costs:
+market-on-close BUY of BNO and XLE (about $10,000 each, whole shares) on the
+entry session, with a GTC stop 12% below the price when the order goes in
+attached as a child order. On the 5th session after entry it cancels the stop
+and sells the same shares market-on-close. Legs are logged in `signals.db`
+table `pm_paper_trades` (local, like `pm_signal`), including skipped and
+missed ones; `track_record.py` lists them under "Paper account fills".
+
+The stop is the one departure from the rule. It is a catastrophe stop: from
+2024-09 to 2026-12, 12% below the entry close was touched within 5 sessions
+in about 5% of BNO holds and 1% of XLE holds (a 5% stop would have been hit
+in 24% of BNO holds and changed the trade). If the PC or Gateway is off
+through the entry close, the leg is logged as missed, not entered late; a
+missed exit goes in at the next close and is flagged late. The rule's
+returns stay the record; the paper fills show it can be traded.
+
+**When the PC is usually on (evenings in Singapore, US pre-market).** An MOC
+order placed in pre-market fills at that day's close, so the entry and the
+exit go in during the evening and fill at 05:00 Singapore time while the PC
+is off. A restarted Gateway reports no executions from earlier days, so the
+next run infers what happened from what survives a restart, cross-checked:
+an entry filled if its stop (a child order, cancelled by IBKR with an
+unfilled entry) is still live and the shares are held, priced at the official
+close; a stop was hit if it is gone and so are the shares, priced at the stop
+price (a gap through the stop would fill lower); an exit filled if the order
+and the shares are gone, priced at the official close. Inferred fills are
+flagged in `pm_paper_trades.inferred` and have no commission. Selling the
+same symbols by hand would confuse the share checks.
+
+**Second paper account in the cloud (Alpaca).** The same code also trades an
+Alpaca *paper* account from the private cloud runner, so a fire is traded
+even when the PC stays off (`AlpacaBroker`; free, email only, no card).
+Differences: the run happens once a day around 00:35 UTC (evening in New
+York), and MOC orders placed after 19:00 ET join the next session's closing
+auction, so entries and exits go in the evening before. Alpaca cannot attach
+a stop to an MOC order, so the stop goes in on the run after the fill; stops
+only trigger in regular hours, so it covers the position from the next
+open. Fills come from Alpaca's own order history, so nothing is inferred,
+and there are no commissions. Its ledger is `record/paper_alpaca.csv` in
+the private repo; `cloud_sync.py` mirrors it into `pm_paper_trades_alpaca`.

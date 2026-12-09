@@ -31,7 +31,7 @@ BRIEF_HOUR = 8            # local time, Monday
 WEEK_S = 7 * 86400
 SCORE_EVERY_S = 15 * 60
 GAP_S = 45 * 60           # no score for longer than this counts as a gap
-ALERT_AT = 60
+from scorer import ALERT_THRESHOLD as ALERT_AT  # noqa: E402  top 2% of days
 RULE_VERSION = "pm3-v1"
 TELEGRAM_LIMIT = 3900
 

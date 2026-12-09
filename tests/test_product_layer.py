@@ -91,11 +91,11 @@ def test_read_csv_skips_header_and_sums(tmp_path):
 
 def test_score_stats_gaps_and_hours_above():
     start, end = 0, 6 * 3600
-    rows = [(t, 70.0 if t < 1800 else 20.0) for t in range(0, 3600, 900)] + [(5 * 3600, 25.0)]
+    rows = [(t, 99.0 if t < 1800 else 50.0) for t in range(0, 3600, 900)] + [(5 * 3600, 60.0)]
     s = brief.score_stats(rows, start, end)
     assert s["gaps"] == [(2700, 5 * 3600), (5 * 3600, end)]
     assert np.isclose(s["hours_above_alert"], 0.5)
-    assert s["max"] == 70.0 and s["last"] == 25.0
+    assert s["max"] == 99.0 and s["last"] == 60.0
 
 
 def test_is_late_uses_utc_point():
@@ -265,27 +265,3 @@ def test_macro_preset_symbols():
 
 import sqlite3 as _sqlite3  # noqa: E402
 import scorer  # noqa: E402
-
-
-def test_market_delta_backfills_from_history(monkeypatch):
-    now = 1_800_000_000
-    conn = _sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE odds (ts INTEGER, slug TEXT, question TEXT, yes_probability REAL)")
-    conn.execute("INSERT INTO odds VALUES (?, 'm1', 'q', 0.30)", (now - 600,))   # seen now, nothing 24h ago
-    conn.executescript(scorer.BACKFILL_SCHEMA)
-    conn.execute("INSERT INTO odds_tokens VALUES ('m1', 'tok1', ?)", (now,))
-    calls = []
-
-    class Resp:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"history": [{"t": now - 86400 - 7200, "p": 0.18}, {"t": now - 86400 - 600, "p": 0.20}]}
-
-    monkeypatch.setattr(scorer.requests, "get", lambda *a, **k: calls.append(k["params"]) or Resp())
-    c = scorer.compute_market_delta_component(conn, now)
-    assert c["n_backfilled"] == 1 and abs(c["raw_avg_delta"] - 0.10) < 1e-9
-    assert np.isclose(c["points"], 0.10 / scorer.MARKET_DELTA_FULL_SCALE * scorer.MARKET_DELTA_MAX_POINTS)
-    scorer.compute_market_delta_component(conn, now)   # second run: served from odds_backfill
-    assert len(calls) == 1 and calls[0]["market"] == "tok1"

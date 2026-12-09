@@ -157,7 +157,8 @@ def main():
                 f"Signal day {day:%Y-%m-%d}: 3-day Polymarket escalation z = {row.pm3_z:.2f} "
                 f"(threshold {RULE_Z}), {int(row.n_active)} active markets.\n"
                 f"Rule: {RULE_TRADES} at the next US close, hold {RULE_HOLD_DAYS} trading days.\n"
-                f"Research signal, not advice; nothing is traded automatically.")
+                f"Research signal, not advice. The paper account trades it automatically "
+                f"(pm_paper_trader.py); no real money.")
         print(text if send_telegram_message(text) else text + "\n(Telegram NOT sent)")
         from explain import spawn  # plain-English follow-up, in the background
         spawn("signal", "--day", day.strftime("%Y-%m-%d"))

@@ -17,7 +17,7 @@ nothing collects, nothing scores and no alerts go out.
   positions stay protected while the PC is off.
 - **Added 2026-12-03:**
   - Windows idle hibernate is now off on mains power. It was set to 3 hours on AC and on battery; background cron jobs don't count as activity, so Windows hibernated mid-collection. Battery is unchanged. To restore: `powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 10800` then `powercfg.exe /setactive SCHEME_CURRENT`.
-  - The market-odds component no longer reads 0 after sleep. When there is no locally collected price from 24 h ago, `scorer.py` takes it from Polymarket's own price history (`odds_backfill`, kept apart from `odds`), so the score is complete on the first run after waking.
+  - The market-odds component no longer reads 0 after sleep. When there is no locally collected price from 24 h ago, `scorer.py` takes it from Polymarket's own price history (`odds_backfill`, kept apart from `odds`), so the score is complete on the first run after waking. (Retired 2026-12-04 with the old points score; removed from the code 2026-12-07.)
   - Dead-man's switch: `scorer.py` updates a secret heartbeat gist after every run. A scheduled GitHub Action (`deadman.yml`) sends one Telegram message per outage once the heartbeat is 75 min old, and the scorer sends "back online" when it resumes. This covers the "PC is off, nothing runs to send the alert" case below. `HEALTHCHECK_URL` (healthchecks.io) also works as an alternative.
 - **Added 2026-12-07: the forward record no longer needs the PC.** The frozen rule pm3-v1 also runs once a day on GitHub Actions in a private repo (free, no card; about 150 of the 2,000 free minutes a month). It keeps its own copy of the record, commits it daily, and sends the Telegram alert when the rule fires. `cloud_sync.py` imports any day the laptop missed into `signals.db`, so the paper trader and `track_record.py` see it. See `docs/SIGNAL_RULE.md`, "Where it runs".
 - **Still needs the PC:** the 15-minute collectors (Osiris jets and GDELT, God's Eye View GPS data), the live score, explanations (Claude runs locally), and the paper trader (IB Gateway). The research found jets and GDELT predict nothing, and the Polymarket prices the rule uses can be re-fetched later, so these gaps cost context rather than the record. A paper trade is still missed if the PC is off through the entry close.
@@ -57,7 +57,7 @@ Osiris, a third-party app run locally, and Osiris scrapes community feeds.
   is thin. So it measures air traffic, not a military build-up.
 - **Thresholds were set by hand:** +20 points of odds movement, double the
   7-day average, VIX 12–32. None of them was tuned on data. The backtest
-  (`scripts/backtest.py`) is rough, and the jets baseline has existed only
+  (`scripts/backtest.py`, removed 2026-12-07 with the old score) was rough, and the jets baseline has existed only
   since 2026-11-12. `research/` now tests the GDELT and VIX components
   against 2018+ market data. Result (`research/FINDINGS.md`): GDELT detects
   events on the day but does not forecast returns or move size; all the

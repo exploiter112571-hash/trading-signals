@@ -53,11 +53,18 @@ N_RANDOM = 2000
 SEED = 7
 
 
-def build_index():
+def build_index(extra=None):
+    """extra: optional DataFrame (token, ts, p) of price points to add to
+    pm_daily before the index is built. scorer.py passes each open market's
+    current price stamped at the next 00:00 UTC, giving a live reading of
+    today's value; omitted (the pm3-v1 job and the backtest), the result is
+    unchanged."""
     conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     m = pd.read_sql("SELECT token, direction, volume, end_date FROM pm_markets WHERE direction != 0", conn)
     d = pd.read_sql("SELECT token, ts, p FROM pm_daily", conn)
     conn.close()
+    if extra is not None and len(extra):
+        d = pd.concat([d, extra[["token", "ts", "p"]]], ignore_index=True)
     # Open markets also return a "now" point at fetch time; keep only the
     # daily points (stamped a few seconds after 00:00 UTC) so live runs match
     # the backtest exactly. The live job runs at 00:30 UTC, outside this window.

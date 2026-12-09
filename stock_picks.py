@@ -44,9 +44,10 @@ UNIVERSE = {
     },
 }
 
-CALM_BELOW = 30
-HIGH_AT = 60
-TREND_POINTS = 5  # score change over 24h that counts as rising/falling
+from scorer import ALERT_THRESHOLD as HIGH_AT, ELEVATED_AT as CALM_BELOW  # noqa: E402  top 2% / top 10% of days
+# Score change over 24h that counts as rising/falling. The score is a
+# percentile, so 20 points means moving past a fifth of all past days.
+TREND_POINTS = 20
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stock_picks (

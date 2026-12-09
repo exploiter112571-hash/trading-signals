@@ -13,9 +13,15 @@ PIPELINE_DATA_DIR=@DATA_DIR@
 # cloud_sync.py first: imports days the cloud runner logged while this PC slept
 # (CLOUD_RECORD_REPO in .env; does nothing without it).
 30 * * * * @PYTHON@ @PIPELINE_DIR@/cloud_sync.py >> @PIPELINE_DIR@/cloud_sync.log 2>&1; @PYTHON@ @PIPELINE_DIR@/pm_daily_signal.py >> @PIPELINE_DIR@/pm_daily_signal.log 2>&1
+# Paper-trade pm3-v1 on the IBKR paper account (MOC entry with a GTC stop, MOC exit
+# after 5 sessions). Every 15 min; exits at once unless a signal or open trade needs it.
+3,18,33,48 * * * * flock -n /tmp/pm-paper.lock @PYTHON@ @PIPELINE_DIR@/pm_paper_trader.py >> @PIPELINE_DIR@/pm_paper_trader.log 2>&1
 # Weekly brief: builds once per ISO week, first run from Monday 08:00 local
 # (hourly so a sleeping PC catches up on wake); sends a summary to Telegram.
 55 * * * * @PYTHON@ @PIPELINE_DIR@/brief.py >> @PIPELINE_DIR@/brief.log 2>&1
 # Insider trades (SEC Form 4) for the watchlist; once a day, hourly so a sleeping PC catches up.
 10 * * * * @PYTHON@ @PIPELINE_DIR@/insiders.py --quiet >> @PIPELINE_DIR@/insiders.log 2>&1
+# Weekly CSV snapshot of the collectors' data pushed to main (data/ only; the live
+# pm-pctl-v1 score and pm3-v1 record are not exported). Hourly so a sleeping PC catches up.
+45 * * * * @PIPELINE_DIR@/deploy/refresh_snapshot.sh >> @PIPELINE_DIR@/snapshot.log 2>&1
 40 * * * * /usr/sbin/logrotate -s @HOME@/.config/logrotate/state @HOME@/.config/logrotate/pipeline.conf
