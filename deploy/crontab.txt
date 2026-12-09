@@ -20,6 +20,10 @@ PIPELINE_DATA_DIR=@DATA_DIR@
 # Paper-trade pm3-v1 on the IBKR paper account (MOC entry with a GTC stop, MOC exit
 # after 5 sessions). Every 15 min; exits at once unless a signal or open trade needs it.
 3,18,33,48 * * * * flock -n /tmp/pm-paper.lock @PYTHON@ @PIPELINE_DIR@/pm_paper_trader.py >> @PIPELINE_DIR@/pm_paper_trader.log 2>&1
+# Go-live check (docs/GO_LIVE.md): weekly progress of the forward record against
+# the pre-registered gates; writes go_live.md, Telegram gets counts only.
+# Hourly so a PC that is off on Monday catches up; acts once per ISO week.
+7 * * * * @PYTHON@ @PIPELINE_DIR@/go_live_check.py --weekly --notify >> @PIPELINE_DIR@/go_live_check.log 2>&1
 # Weekly brief: builds once per ISO week, first run from Monday 08:00 local
 # (hourly so a sleeping PC catches up on wake); sends a summary to Telegram.
 55 * * * * @PYTHON@ @PIPELINE_DIR@/brief.py >> @PIPELINE_DIR@/brief.log 2>&1

@@ -16,6 +16,10 @@ pooled p 0.52). So today there is no shown edge, only a candidate.
 
 ## 1. Evidence gate (all must hold)
 
+`go_live_check.py` scores the record against every gate below and writes
+`go_live.md` (local, not published). Cron runs it weekly and sends a
+Telegram line with counts only.
+
 **When:** evaluate once, when the forward record (pm_signal, from 2026-12-01)
 has **25 traded signals**, or on **2028-12-31**, whichever is first. A
 traded signal is a fire that is not skipped by the one-position rule. Looks

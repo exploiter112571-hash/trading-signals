@@ -834,6 +834,8 @@ def main():
         HALT_FILE.write_text(f"{why} ({datetime.now().isoformat(timespec='minutes')})\n")
         return notify(f"pm3-v1 paper: kill switch ON ({why}). No new entries; open trades still exit.")
     if "--resume" in sys.argv:
+        if HALT_FILE.exists():  # a full on/off cycle: gate 8 of docs/GO_LIVE.md
+            state_set(conn, "kill_switch_cycled", datetime.now().isoformat(timespec="minutes"))
         HALT_FILE.unlink(missing_ok=True)
         return notify("pm3-v1 paper: kill switch off; new entries allowed.")
     dry = "--dry-run" in sys.argv
