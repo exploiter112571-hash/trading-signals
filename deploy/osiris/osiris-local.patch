@@ -1,5 +1,5 @@
 diff --git a/src/app/api/flights/route.ts b/src/app/api/flights/route.ts
-index 20fd8ee..0e41ce0 100644
+index 20fd8ee..4dd105a 100644
 --- a/src/app/api/flights/route.ts
 +++ b/src/app/api/flights/route.ts
 @@ -7,6 +7,11 @@ import { NextResponse } from 'next/server';
@@ -29,11 +29,36 @@ index 20fd8ee..0e41ce0 100644
  
  // Helicopter type codes
  const HELI_TYPES = new Set([
-@@ -58,12 +69,18 @@ async function fetchRegion(region: typeof REGIONS[0]): Promise<any[]> {
+@@ -53,21 +64,46 @@ const MILITARY_INDICATORS = new Set([
+ 
+ const AIRLINE_CODE_RE = /^([A-Z]{3})\d/;
+ 
+-async function fetchRegion(region: typeof REGIONS[0]): Promise<any[]> {
++// Local change: firing all tiles at once drew HTTP 429s from adsb.lol on the
++// Gulf tiles (partial Gulf counts in the pipeline). Requests are now started
++// STAGGER_MS apart, Gulf tiles first, and a 429 or timeout is retried once.
++// Worst case stays under the pipeline poller's 30 s wait.
++const STAGGER_MS = 250;
++const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
++
++async function fetchRegion(region: typeof REGIONS[0], delayMs = 0): Promise<any[]> {
++  await sleep(delayMs);
++  for (let attempt = 0; attempt < 2; attempt++) {
++    const got = await fetchRegionOnce(region);
++    if (got !== null) return got;
++    if (attempt === 0) await sleep(1500);
++  }
++  return [];
++}
++
++/** Aircraft list, [] on a hard error, or null when worth one retry (429, timeout, network). */
++async function fetchRegionOnce(region: typeof REGIONS[0]): Promise<any[] | null> {
+   try {
      const url = `https://api.adsb.lol/v2/lat/${region.lat}/lon/${region.lon}/dist/${region.dist}`;
      const res = await fetch(url, {
-       signal: AbortSignal.timeout(12000),
+-      signal: AbortSignal.timeout(12000),
 -      headers: { 'Accept': 'application/json' },
++      signal: AbortSignal.timeout(10000),
 +      headers: {
 +        'Accept': 'application/json',
 +        'User-Agent': 'OSIRIS-local-test/1.0 (+https://github.com/aiacos/osiris)',
@@ -46,9 +71,28 @@ index 20fd8ee..0e41ce0 100644
 +    // Previously non-OK responses were dropped silently, which hid the
 +    // 250 NM limit change entirely.
 +    console.warn(`Region fetch HTTP ${res.status} for lat=${region.lat} lon=${region.lon}: ${(await res.text()).slice(0, 120)}`);
++    return res.status === 429 || res.status >= 500 ? null : [];
    } catch (e) {
      console.warn(`Region fetch failed for lat=${region.lat}:`, e);
++    return null;
    }
+-  return [];
+ }
+ 
+ function classifyFlight(f: any) {
+@@ -163,8 +199,11 @@ export async function GET() {
+   // Start new global fetch
+   fetchPromise = (async () => {
+     // Fetch all 6 regions in parallel
++    // Gulf tiles (dist 250) first, then the rest, each start STAGGER_MS apart.
++    const ordered = [...REGIONS.filter(r => r.dist <= 250 && r.lat >= 20 && r.lat <= 30 && r.lon >= 45 && r.lon <= 60),
++                     ...REGIONS.filter(r => !(r.dist <= 250 && r.lat >= 20 && r.lat <= 30 && r.lon >= 45 && r.lon <= 60))];
+     const regionResults = await Promise.allSettled(
+-      REGIONS.map(r => fetchRegion(r))
++      ordered.map((r, i) => fetchRegion(r, i * STAGGER_MS))
+     );
+ 
+     const allRaw: any[] = [];
 diff --git a/src/app/api/gdelt/route.ts b/src/app/api/gdelt/route.ts
 index 89090c3..294f605 100644
 --- a/src/app/api/gdelt/route.ts
