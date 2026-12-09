@@ -9,3 +9,6 @@ deploy/build/
 track_record.md
 briefs/
 portfolio.csv
+*.log.*
+*.db.bak-*
+research/.resume_jets*
