@@ -64,9 +64,9 @@ Requires a `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHANNEL` in a `.env` file (path co
 55 * * * * python3 brief.py >> brief.log 2>&1
 ```
 
-## ibkr/ — paper trading execution (manual, not automated)
+## ibkr/ — manual paper trading execution
 
-Scripts that touch the IB Gateway paper trading API directly. **Trades are never placed automatically by this pipeline** — every trade in `trade_log.md` was placed manually via `place_order.py`, in response to an explicit decision each time, usually informed by (but never auto-triggered by) the score above.
+Scripts that touch the IB Gateway paper trading API directly. Every trade in `trade_log.md` was placed manually via `place_order.py`, in response to an explicit decision each time, usually informed by (but never auto-triggered by) the score above. The one automated path is **`pm_paper_trader.py`**, which trades fired pm3-v1 signals on the **paper** account only (see below); nothing places orders on a live account.
 
 - **`balance.py`** — connects to IB Gateway (port 4002, paper) and prints net liquidation value.
 - **`place_order.py`** — places a market order and *requires* a `--stop PERCENT` argument; refuses to run without it. On fill, automatically attaches a GTC (good-til-canceled) protective stop at that percentage from the fill price. There is no code path to an unprotected position through this script. It also refuses (exit 2) to place outside the exchange's regular session, read from IB's `liquidHours` (override with `--allow-outside-rth`), so a delayed or woken scheduler can't fill pre-market.
@@ -99,7 +99,7 @@ Snapshot as of 2026-11-11. Only the first group feeds the score; several collect
 | yfinance: VIX, S&P 500, gold, 10Y/30Y yields | `scripts/macro_fetch.py` (hourly) | `~/macro.db` `prices` | daily bars | nothing yet |
 | FRED: `DGS2` (2Y Treasury), `BAMLH0A0HYM2` (HY credit spread) | `scripts/macro_fetch.py` (hourly; key in `~/.fred_api_key`, 0600) | `~/macro.db` `fred_series` | DGS2 since 1976, HY OAS since 2023; ~1–2 day publication lag | nothing yet |
 
-**IBKR is not connected to any of these.** Only `ibkr/place_order.py` and `ibkr/balance.py` talk to IB Gateway (paper, port 4002), and neither is run by cron or systemd. Every trade is a manual decision; the score informs it but never triggers it. Executions placed by `place_order.py` show `clientId=4` in IB's execution records.
+**IBKR is not connected to any of these.** Three things talk to IB Gateway (paper, port 4002): `ibkr/place_order.py` and `ibkr/balance.py`, which are run by hand only (executions from `place_order.py` show `clientId=4`), and `pm_paper_trader.py`, which cron runs every 15 min to trade fired pm3-v1 signals on the paper account (`clientId=7`; it refuses non-paper accounts). The live score never triggers a trade.
 
 Known gaps / candidate improvements: the Israel next-PM markets match the "israel" keyword but are domestic politics, diluting the market-delta component; Kalshi and FRED (e.g. the HY credit spread as a second stress gauge beside VIX) are collected but unused; collection pauses whenever the host PC sleeps (GTC stops live at IBKR and are unaffected).
 
