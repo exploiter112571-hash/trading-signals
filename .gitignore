@@ -12,3 +12,8 @@ portfolio.csv
 *.log.*
 *.db.bak-*
 research/.resume_jets*
+
+# kill switch files (pm_paper_trader.py --halt) and the paper test ledger
+TRADING_HALTED
+TEST_HALTED
+paper_test.db*

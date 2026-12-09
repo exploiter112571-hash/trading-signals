@@ -30,6 +30,13 @@ the broker. Usage:
     python3 pm_paper_trader.py            # act
     python3 pm_paper_trader.py --dry-run  # connect and say what it would do
     python3 pm_paper_trader.py --status   # print the paper ledger, no broker
+    python3 pm_paper_trader.py --halt why # kill switch: no new entries (exits go on)
+    python3 pm_paper_trader.py --resume   # kill switch off
+
+Risk limits (docs/GO_LIVE.md) are checked before each entry: kill switch,
+realised loss limit, leg size and gross exposure caps, and no second entry
+or exit if one is already at the broker. Each run also checks that held legs'
+shares are in the account, and alerts if the Gateway stays down while needed.
 """
 
 import math
@@ -47,10 +54,14 @@ DB_PATH = os.environ.get("SIGNALS_DB", str(HERE / "signals.db"))
 RULE_VERSION = "pm3-v1"
 HOLD_DAYS = 5
 LEGS = ["BNO", "XLE"]
+# A test run (deploy/paper_test.sh) overrides the legs and the order tag so it
+# can never touch the rule's own orders or positions.
+LEGS = os.environ["PM_PAPER_LEGS"].split(",") if os.environ.get("PM_PAPER_LEGS") else LEGS
+ORDER_TAG = os.environ.get("PM_PAPER_TAG", RULE_VERSION)
 
 # Paper-trading choices (not part of the rule; see docs/SIGNAL_RULE.md).
 PAPER_START = os.environ.get("PM_PAPER_START", "2026-12-04")  # first signal day the paper account trades
-NOTIONAL_PER_LEG = 10_000.0  # USD; whole shares, rounded down
+NOTIONAL_PER_LEG = float(os.environ.get("PM_PAPER_NOTIONAL", 10_000))  # USD; whole shares, rounded down
 STOP_PCT = 12.0              # catastrophe stop below the reference price
 CUTOFF_MINUTES = 15          # place MOC orders at least this long before the close
 
@@ -60,6 +71,14 @@ CLIENT_ID = 7                # fixed, so later runs can see and cancel their own
 ET = ZoneInfo("America/New_York")
 
 ACTIVE = ("entry_placed", "open", "exit_placed")
+
+# --- risk limits (docs/GO_LIVE.md). Checked before every new entry; exits are
+# never blocked, since they reduce risk.
+MAX_LEG_NOTIONAL = float(os.environ.get("PM_MAX_LEG_NOTIONAL", NOTIONAL_PER_LEG * 1.05))
+MAX_GROSS = float(os.environ.get("PM_MAX_GROSS", NOTIONAL_PER_LEG * len(LEGS) * 1.1))
+LOSS_LIMIT = float(os.environ.get("PM_LOSS_LIMIT", 0.15 * NOTIONAL_PER_LEG * len(LEGS)))  # realised USD
+HALT_FILE = Path(os.environ.get("PM_HALT_FILE", str(HERE / "TRADING_HALTED")))
+GATEWAY_ALERT_AFTER = 45 * 60  # seconds the Gateway may be unreachable while it is needed
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pm_paper_trades (
@@ -138,7 +157,62 @@ def stop_for(price):
 
 
 def ref(signal_day, symbol, kind):
-    return f"{RULE_VERSION}:{signal_day}:{symbol}:{kind}"
+    return f"{ORDER_TAG}:{signal_day}:{symbol}:{kind}"
+
+
+# --- risk controls (pure, tested) -------------------------------------------
+
+def realised_pnl(rows):
+    """USD profit of finished legs, after the commissions that are known."""
+    pnl = 0.0
+    for r in rows:
+        if r["status"] in ("closed", "stopped") and r["entry_price"] and r["exit_price"] and r["qty"]:
+            pnl += (r["exit_price"] - r["entry_price"]) * r["qty"]
+            pnl -= (r["entry_commission"] or 0) + (r["exit_commission"] or 0)
+    return pnl
+
+
+def gross_exposure(rows):
+    """USD at risk in legs that are placed or held."""
+    return sum((r["qty"] or 0) * (r["entry_price"] or r["ref_price"] or 0)
+               for r in rows if r["status"] in ACTIVE)
+
+
+def halt_reason(rows):
+    """Why new entries must not go in, or None. Manual kill switch (a file, or
+    PM_TRADING_HALTED for the cloud runner) or the realised loss limit."""
+    if HALT_FILE.exists():
+        return "kill switch on: " + (HALT_FILE.read_text().strip() or str(HALT_FILE))
+    if os.environ.get("PM_TRADING_HALTED"):
+        return "kill switch on: PM_TRADING_HALTED=" + os.environ["PM_TRADING_HALTED"]
+    pnl = realised_pnl(rows)
+    if pnl <= -LOSS_LIMIT:
+        return f"loss limit: realised {pnl:,.0f} USD is past -{LOSS_LIMIT:,.0f}"
+    return None
+
+
+def entry_problem(rows, qty, price):
+    """Why this entry breaks a size limit, or None."""
+    if qty <= 0:
+        return f"size: {qty} shares at {price:.2f}"
+    if qty * price > MAX_LEG_NOTIONAL:
+        return f"leg size {qty * price:,.0f} USD is over {MAX_LEG_NOTIONAL:,.0f}"
+    if gross_exposure(rows) + qty * price > MAX_GROSS:
+        return f"gross exposure would be {gross_exposure(rows) + qty * price:,.0f} USD, over {MAX_GROSS:,.0f}"
+    return None
+
+
+def position_mismatches(rows, position):
+    """Held legs whose shares do not match the account. position(symbol) gives
+    the account's shares. Returns [(signal_day, symbol, expected, actual)]."""
+    out = []
+    for r in rows:
+        if r["status"] in ("open", "exit_placed") and r["qty"]:
+            want = (r["pos_before"] or 0) + r["qty"]
+            got = position(r["symbol"])
+            if abs(got - want) > 1e-9:
+                out.append((r["signal_day"], r["symbol"], want, got))
+    return out
 
 
 # --- ledger -----------------------------------------------------------------
@@ -147,6 +221,7 @@ def db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute(SCHEMA)
+    conn.execute("CREATE TABLE IF NOT EXISTS pm_risk_state (key TEXT PRIMARY KEY, value TEXT)")
     have = {r[1] for r in conn.execute("PRAGMA table_info(pm_paper_trades)")}
     for col, typ in (("pos_before", "REAL"), ("stop_cancelled", "INTEGER DEFAULT 0"), ("inferred", "TEXT")):
         if col not in have:  # tables created before these columns existed
@@ -174,6 +249,26 @@ def upsert(conn, signal_day, symbol, **fields):
     conn.commit()
 
 
+def state_get(conn, key):
+    r = conn.execute("SELECT value FROM pm_risk_state WHERE key = ?", (key,)).fetchone()
+    return r[0] if r else None
+
+
+def state_set(conn, key, value):
+    if value is None:
+        conn.execute("DELETE FROM pm_risk_state WHERE key = ?", (key,))
+    else:
+        conn.execute("INSERT OR REPLACE INTO pm_risk_state VALUES (?, ?)", (key, str(value)))
+    conn.commit()
+
+
+def alert_once(conn, key, text):
+    """notify() once per key (keys carry the day, so a problem repeats daily)."""
+    if state_get(conn, "alerted:" + key) is None:
+        notify(text)
+        state_set(conn, "alerted:" + key, int(datetime.now(timezone.utc).timestamp()))
+
+
 def unhandled_signals(conn):
     return [r[0] for r in conn.execute(
         "SELECT signal_day FROM pm_signal WHERE fired = 1 AND rule_version = ? AND signal_day >= ? "
@@ -193,6 +288,8 @@ def needs_broker(conn):
 # --- broker -----------------------------------------------------------------
 
 def notify(text):
+    if ORDER_TAG != RULE_VERSION:  # a test run: never looks like the rule
+        text = text.replace(f"{RULE_VERSION} paper", f"TEST ({ORDER_TAG}) paper")
     print(text)
     try:
         from scorer import send_telegram_message
@@ -597,6 +694,13 @@ def run(broker, conn, dry):
                         notify(f"pm3-v1 paper: exit MOC for {sym} (signal {sd}) did not fill; retrying. "
                                "No stop is in place until it sells.")
 
+    # 2b. Every held leg's shares must be in the account (more or fewer means
+    #     a duplicate fill, a manual trade, or a fill this script missed).
+    for sd, sym, want, got in position_mismatches(ledger(conn), broker.position):
+        alert_once(conn, f"pos:{sd}:{sym}:{today}",
+                   f"pm3-v1 paper RISK: {sym} (signal {sd}) expects {want:g} shares in the account, "
+                   f"it holds {got:g}. Check the account by hand.")
+
     # 3. Exits due.
     for r in ledger(conn):
         if r["status"] != "open":
@@ -621,6 +725,12 @@ def run(broker, conn, dry):
                        "nothing sold. Check the account by hand.")
             continue
         upsert(conn, sd, sym, stop_cancelled=1)
+        if broker.open_order(ref(sd, sym, "exit")) or broker.fill(ref(sd, sym, "exit")):
+            # Placed by an earlier run that died before recording it: never a second one.
+            upsert(conn, sd, sym, status="exit_placed", exit_placed_on=today.isoformat(), exit_late=int(late),
+                   note="exit order found at the broker from an earlier run; not placed again")
+            notify(f"pm3-v1 paper: exit for {sym} (signal {sd}) was already at the broker; not placed again.")
+            continue
         t = broker.place_exit(sd, sym, r["qty"])
         if broker.accepted(t):
             upsert(conn, sd, sym, status="exit_placed", exit_order_id=t.order.orderId,
@@ -656,9 +766,31 @@ def run(broker, conn, dry):
                 notify(f"pm3-v1 paper: signal {sd} MISSED; its entry close ({due}) passed "
                        "before the order could go in (PC or Gateway off?).")
             continue
+        halted = halt_reason(ledger(conn))
+        if halted:
+            if dry:
+                act(f"log signal {sd} as skipped ({halted})")
+            else:
+                for sym in LEGS:
+                    upsert(conn, sd, sym, status="skipped", note="halted: " + halted)
+                notify(f"pm3-v1 paper: signal {sd} NOT traded: {halted}.")
+            continue
         for sym in LEGS:
             px = broker.price(sym)
             qty, stop_px = shares_for(px), stop_for(px)
+            problem = entry_problem(ledger(conn), qty, px)
+            if problem:
+                if not dry:
+                    upsert(conn, sd, sym, status="skipped", entry_due=due.isoformat(), note="risk limit: " + problem)
+                notify(f"pm3-v1 paper: {sym} entry (signal {sd}) blocked: {problem}.")
+                continue
+            if broker.open_order(ref(sd, sym, "entry")) or broker.fill(ref(sd, sym, "entry")):
+                if not dry:
+                    upsert(conn, sd, sym, status="error", entry_due=due.isoformat(),
+                           note="entry order already at the broker from an earlier run; not placed again")
+                notify(f"pm3-v1 paper: an entry for {sym} (signal {sd}) is already at the broker but not in "
+                       "the ledger; not placing a second one. Check the account by hand.")
+                continue
             if dry:
                 act(f"place MOC BUY {qty} {sym} (~{px:.2f}) with GTC stop {stop_px} (signal {sd})")
                 continue
@@ -682,6 +814,8 @@ def run(broker, conn, dry):
 
 def print_status(conn):
     rows = ledger(conn)
+    print(f"risk: {halt_reason(rows) or 'entries allowed'}; realised {realised_pnl(rows):+,.0f} USD "
+          f"(limit -{LOSS_LIMIT:,.0f}); exposure {gross_exposure(rows):,.0f} of {MAX_GROSS:,.0f} USD")
     if not rows:
         print("No paper trades yet.")
         return
@@ -695,8 +829,16 @@ def main():
     conn = db()
     if "--status" in sys.argv:
         return print_status(conn)
+    if "--halt" in sys.argv:
+        why = " ".join(sys.argv[sys.argv.index("--halt") + 1:]) or "halted by hand"
+        HALT_FILE.write_text(f"{why} ({datetime.now().isoformat(timespec='minutes')})\n")
+        return notify(f"pm3-v1 paper: kill switch ON ({why}). No new entries; open trades still exit.")
+    if "--resume" in sys.argv:
+        HALT_FILE.unlink(missing_ok=True)
+        return notify("pm3-v1 paper: kill switch off; new entries allowed.")
     dry = "--dry-run" in sys.argv
     if not dry and not needs_broker(conn):
+        state_set(conn, "gateway_down_since", None)
         return
     try:
         broker = Broker()
@@ -704,7 +846,16 @@ def main():
         raise
     except Exception as exc:
         print(f"{datetime.now().isoformat(timespec='seconds')} cannot reach IB Gateway on {HOST}:{PORT}: {exc}")
+        now = int(datetime.now(timezone.utc).timestamp())
+        since = state_get(conn, "gateway_down_since")
+        if since is None:
+            state_set(conn, "gateway_down_since", now)
+        elif now - int(since) >= GATEWAY_ALERT_AFTER:
+            alert_once(conn, f"gateway:{since}",
+                       f"pm3-v1 paper: IB Gateway unreachable for {(now - int(since)) // 60} min while a "
+                       f"signal or open trade needs it ({exc}). Start the Gateway.")
         sys.exit(1)
+    state_set(conn, "gateway_down_since", None)
     try:
         run(broker, conn, dry)
     finally:
