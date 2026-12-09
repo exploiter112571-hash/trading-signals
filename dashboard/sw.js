@@ -3,7 +3,7 @@
 // the last good copy (marked with an X-From-Cache header so the page can say
 // it is showing old data). Ask, lens, filing and exposure always go to the
 // network: they are on-demand and may cost money.
-const VERSION = "gulf-risk-v1";
+const VERSION = "gulf-risk-v2";  // bump when index.html changes (score pm-pctl-v1)
 const SHELL = ["./", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png", "icons/apple-touch-icon.png"];
 const OFFLINE_APIS = ["api/summary", "api/upcoming", "api/brief"];
 
