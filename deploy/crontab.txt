@@ -10,7 +10,9 @@ PIPELINE_DATA_DIR=@DATA_DIR@
 # Frozen Polymarket signal (docs/SIGNAL_RULE.md): runs once per UTC day.
 # Called hourly so a PC asleep at 00:30 UTC catches up on wake; the script
 # exits at once if it already ran this UTC day (works in any host timezone).
-30 * * * * @PYTHON@ @PIPELINE_DIR@/pm_daily_signal.py >> @PIPELINE_DIR@/pm_daily_signal.log 2>&1
+# cloud_sync.py first: imports days the cloud runner logged while this PC slept
+# (CLOUD_RECORD_REPO in .env; does nothing without it).
+30 * * * * @PYTHON@ @PIPELINE_DIR@/cloud_sync.py >> @PIPELINE_DIR@/cloud_sync.log 2>&1; @PYTHON@ @PIPELINE_DIR@/pm_daily_signal.py >> @PIPELINE_DIR@/pm_daily_signal.log 2>&1
 # Paper-trade pm3-v1 on the IBKR paper account (MOC entry with a GTC stop, MOC exit
 # after 5 sessions). Every 15 min; exits at once unless a signal or open trade needs it.
 3,18,33,48 * * * * flock -n /tmp/pm-paper.lock @PYTHON@ @PIPELINE_DIR@/pm_paper_trader.py >> @PIPELINE_DIR@/pm_paper_trader.log 2>&1

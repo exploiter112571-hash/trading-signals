@@ -101,8 +101,10 @@ CREATE TABLE IF NOT EXISTS jets (
 GDELT_V2_BASE = "https://data.gdeltproject.org/gdeltv2/"
 GDELT_STEP_SECONDS = 15 * 60
 GDELT_TIMEOUT_SECONDS = 30
-# Exports caught up per normal poll if earlier polls were missed (2h).
-GDELT_MAX_CATCHUP = 8
+# Exports caught up per normal poll if earlier polls were missed: 2 days, so
+# the PC's usual ~20 h overnight shutdown is refilled on the first evening poll
+# (~80 small downloads, 1-2 min). Longer gaps: poller.py --backfill-gdelt DAYS.
+GDELT_MAX_CATCHUP = 2 * 96
 # Events table columns (GDELT 2.0, 61 columns).
 GDELT_COL_ROOT_CODE = 28
 GDELT_COL_QUAD_CLASS = 29
