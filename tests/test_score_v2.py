@@ -48,7 +48,9 @@ NOW = START + (N_DAYS - 1) * DAY + 12 * 3600  # midday on the last day with a 00
 
 
 def fake_prices(monkeypatch, price_of):
-    class Resp:
+    class Resp:  # data-api v2 /prices-history
+        status_code, headers = 200, {}
+
         def __init__(self, token):
             self.token = token
 
@@ -57,9 +59,10 @@ def fake_prices(monkeypatch, price_of):
 
         def json(self):
             p = price_of(self.token)
-            return {"history": [] if p is None else [{"t": NOW - 1800, "p": p}]}
+            pts = [] if p is None else [{"timestamp": NOW - 1800, "price": p, "resolution_seconds": 0}]
+            return {"data": pts, "pagination": {"has_more": False, "next_cursor": None}}
 
-    monkeypatch.setattr(scorer.requests, "get", lambda url, params, timeout: Resp(params["market"]))
+    monkeypatch.setattr(scorer.requests, "get", lambda url, params, timeout: Resp(params["token_id"]))
 
 
 def test_build_index_extra_adds_live_day(research_db):

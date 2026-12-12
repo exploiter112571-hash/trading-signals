@@ -276,16 +276,20 @@ def test_market_delta_backfills_from_history(monkeypatch):
     conn.execute("INSERT INTO odds_tokens VALUES ('m1', 'tok1', ?)", (now,))
     calls = []
 
-    class Resp:
+    class Resp:  # data-api v2 /prices-history
+        status_code, headers = 200, {}
+
         def raise_for_status(self):
             pass
 
         def json(self):
-            return {"history": [{"t": now - 86400 - 7200, "p": 0.18}, {"t": now - 86400 - 600, "p": 0.20}]}
+            return {"data": [{"timestamp": now - 86400 - 7200, "price": 0.18, "resolution_seconds": 3600},
+                             {"timestamp": now - 86400 - 600, "price": 0.20, "resolution_seconds": 0}],
+                    "pagination": {"has_more": False, "next_cursor": None}}
 
     monkeypatch.setattr(scorer.requests, "get", lambda *a, **k: calls.append(k["params"]) or Resp())
     c = scorer.compute_market_delta_component(conn, now)
     assert c["n_backfilled"] == 1 and abs(c["raw_avg_delta"] - 0.10) < 1e-9
     assert np.isclose(c["points"], 0.10 / scorer.MARKET_DELTA_FULL_SCALE * scorer.MARKET_DELTA_MAX_POINTS)
     scorer.compute_market_delta_component(conn, now)   # second run: served from odds_backfill
-    assert len(calls) == 1 and calls[0]["market"] == "tok1"
+    assert len(calls) == 1 and calls[0]["token_id"] == "tok1"
