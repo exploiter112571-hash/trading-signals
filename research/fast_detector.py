@@ -69,14 +69,9 @@ WORKERS = 4
 def fetch_chunk(token, start):
     for attempt in range(5):
         try:
-            r = requests.get(et.HISTORY_URL, params={"market": token, "startTs": start,
-                                                     "endTs": start + CHUNK, "fidelity": 60}, timeout=30)
-            if r.status_code == 429:
-                time.sleep(5 * (attempt + 1))
-                continue
-            r.raise_for_status()
-            return token, start, [(int(h["t"]), float(h["p"])) for h in r.json().get("history") or []]
-        except (requests.RequestException, ValueError, KeyError):
+            return token, start, et.polymarket_history.points(token, start=start, end=start + CHUNK,
+                                                              bucket_seconds=3600)
+        except (et.polymarket_history.HistoryError, ValueError, KeyError):
             time.sleep(3 * (attempt + 1))
     return token, start, None
 

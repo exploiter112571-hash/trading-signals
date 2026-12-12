@@ -30,12 +30,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
+import sys
+
 import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # polymarket_history at the repo root
+import polymarket_history  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DB_PATH = os.environ.get("RESEARCH_DB", str(HERE / "research.db"))
 SEARCH_URL = "https://gamma-api.polymarket.com/public-search"
-HISTORY_URL = "https://clob.polymarket.com/prices-history"
+HISTORY_URL = polymarket_history.URL  # was clob.polymarket.com/prices-history, retired ~2026-12-10
 QUERIES = ["iran", "hormuz", "khamenei", "houthi", "red sea", "tanker", "strait",
            "saudi", "qatar", "uae", "oman", "kuwait", "bahrain", "yemen", "irgc", "gulf"]
 MAX_PAGES = 60
@@ -130,18 +135,36 @@ def search_markets(session):
 
 
 def fetch_history(token):
-    for attempt in range(4):
-        try:
-            r = requests.get(HISTORY_URL, params={"market": token, "interval": "max", "fidelity": 1440},
-                             timeout=TIMEOUT)
-            if r.status_code == 429:
-                time.sleep(5 * (attempt + 1))
-                continue
-            r.raise_for_status()
-            return token, r.json().get("history") or []
-        except requests.RequestException:
-            time.sleep(3 * (attempt + 1))
-    raise RuntimeError("price history fetch failed")
+    """(token, [(ts, price, resolution_seconds)]): daily buckets for the whole
+    history plus the latest tick, as interval=max&fidelity=1440 gave before."""
+    try:
+        return token, polymarket_history.history(token, interval="max", bucket_seconds=86400, timeout=TIMEOUT)
+    except polymarket_history.HistoryError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+MIDNIGHT_SLACK = 15 * 60  # the old endpoint stamped daily points a few seconds after 00:00
+
+
+def store_history(conn, token, hist):
+    """Write one market's history, keeping ONE daily point per day: the old
+    endpoint stamped them at 00:00:xx, the new one at 00:00:00, so a day that
+    already has a point has that row's price replaced (as the old code
+    replaced it on every run) instead of gaining a second point. Intraday
+    ticks are stored as before. Returns the number of daily points."""
+    have = {ts // 86400: ts for (ts,) in conn.execute(
+        "SELECT ts FROM pm_daily WHERE token = ? AND ts % 86400 < ?", (token, MIDNIGHT_SLACK))}
+    daily = 0
+    for ts, p, res in hist:
+        if ts % 86400 < MIDNIGHT_SLACK:
+            if res == 0 and ts // 86400 in have:
+                continue  # a tick just after midnight: the day's daily point is already there
+            conn.execute("INSERT OR REPLACE INTO pm_daily VALUES (?,?,?)", (token, have.get(ts // 86400, ts), p))
+            have.setdefault(ts // 86400, ts)
+            daily += res == 86400
+        else:
+            conn.execute("INSERT OR REPLACE INTO pm_daily VALUES (?,?,?)", (token, ts, p))
+    return daily
 
 
 def main():
@@ -173,9 +196,8 @@ def main():
             except Exception as exc:
                 print(f"history failed: {exc}")
                 continue
-            conn.executemany("INSERT OR REPLACE INTO pm_daily VALUES (?,?,?)",
-                             [(token, int(h["t"]), float(h["p"])) for h in hist])
-            conn.execute("UPDATE pm_markets SET n_days = ? WHERE token = ?", (len(hist), token))
+            n = store_history(conn, token, hist)
+            conn.execute("UPDATE pm_markets SET n_days = ? WHERE token = ?", (n, token))
             done += 1
             if done % 50 == 0:
                 conn.commit()
