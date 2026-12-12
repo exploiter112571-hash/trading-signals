@@ -63,7 +63,12 @@ import pm_signal  # noqa: E402
 RESEARCH_DB = pm_signal.DB_PATH
 CACHE_DB = HERE / "event_timing.db"
 OUT = HERE / "EVENT_TIMING.md"
-HISTORY_URL = "https://clob.polymarket.com/prices-history"
+import sys as _sys  # noqa: E402
+
+_sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import polymarket_history  # noqa: E402
+
+HISTORY_URL = polymarket_history.URL  # the CLOB endpoint was retired ~2026-12-10
 
 FIRST_DAY = "2024-09-01"
 # research/backfill_adsb_gulf.py EVENTS since FIRST_DAY, plus Al Udeid from validate_signal.py.
@@ -93,15 +98,9 @@ def hourly_prices(token, start, end, cache):
         return rows
     for attempt in range(4):
         try:
-            r = requests.get(HISTORY_URL, params={"market": token, "startTs": start, "endTs": end,
-                                                  "fidelity": 60}, timeout=30)
-            if r.status_code == 429:
-                time.sleep(5 * (attempt + 1))
-                continue
-            r.raise_for_status()
-            hist = [(int(h["t"]), float(h["p"])) for h in r.json().get("history") or []]
+            hist = polymarket_history.points(token, start=start, end=end, bucket_seconds=3600)
             break
-        except (requests.RequestException, ValueError, KeyError):
+        except (polymarket_history.HistoryError, ValueError, KeyError):
             time.sleep(3 * (attempt + 1))
     else:
         raise RuntimeError(f"hourly history failed for {token}")

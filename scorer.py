@@ -186,7 +186,9 @@ def back_online_message(prev_ts, now_ts):
 
 
 # Polymarket CLOB price history (the live pm3_z reading below).
-CLOB_HISTORY_URL = "https://clob.polymarket.com/prices-history"
+import polymarket_history  # noqa: E402  (the CLOB endpoint was retired ~2026-12-10)
+
+CLOB_HISTORY_URL = polymarket_history.URL
 HISTORY_TIMEOUT_SECONDS = 6
 
 
@@ -274,11 +276,9 @@ def fetch_live_prices(tokens, now_ts):
 
     def one(token):
         try:
-            r = requests.get(CLOB_HISTORY_URL, params={"market": token, "interval": "1d", "fidelity": 60},
-                             timeout=HISTORY_TIMEOUT_SECONDS)
-            r.raise_for_status()
-            pts = [(int(h["t"]), float(h["p"])) for h in r.json().get("history") or []]
-        except (requests.RequestException, ValueError, KeyError, TypeError):
+            pts = polymarket_history.points(token, interval="1d", bucket_seconds=3600,
+                                            timeout=HISTORY_TIMEOUT_SECONDS, retries=2)
+        except (polymarket_history.HistoryError, ValueError, KeyError, TypeError):
             return token, None
         pts = [pt for pt in pts if now_ts - LIVE_PRICE_MAX_AGE_SECONDS <= pt[0] <= now_ts + 300]
         return token, (max(pts)[1] if pts else None)

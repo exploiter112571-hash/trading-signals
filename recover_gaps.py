@@ -45,7 +45,9 @@ import requests
 HERE = Path(__file__).resolve().parent
 DB_PATH = os.environ.get("SIGNALS_DB", str(HERE / "signals.db"))
 GAMMA = "https://gamma-api.polymarket.com/markets"
-CLOB_HISTORY = "https://clob.polymarket.com/prices-history"
+import polymarket_history  # noqa: E402  (the CLOB endpoint was retired ~2026-12-10)
+
+CLOB_HISTORY = polymarket_history.URL
 SLOT = 15 * 60
 GAP = 45 * 60
 STALE_SECONDS = 2 * 3600
@@ -86,11 +88,9 @@ def history(token, start, end):
     points = []
     for a in range(start, end, CHUNK):
         try:
-            r = requests.get(CLOB_HISTORY, params={"market": token, "startTs": a - STALE_SECONDS,
-                                                   "endTs": min(a + CHUNK, end), "fidelity": 15}, timeout=30)
-            r.raise_for_status()
-            points += [(int(h["t"]), float(h["p"])) for h in r.json().get("history") or []]
-        except (requests.RequestException, ValueError, KeyError):
+            points += polymarket_history.points(token, start=a - STALE_SECONDS, end=min(a + CHUNK, end),
+                                                bucket_seconds=SLOT)
+        except (polymarket_history.HistoryError, ValueError, KeyError):
             return None
     return sorted(set(points))
 
