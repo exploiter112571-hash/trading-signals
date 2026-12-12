@@ -65,10 +65,8 @@ def fill_daily_gaps_from_hourly():
 
     def hourly(token):
         try:
-            r = requests.get(backfill.HISTORY_URL, params={"market": token, "interval": "1w", "fidelity": 60},
-                             timeout=backfill.TIMEOUT)
-            r.raise_for_status()
-            return token, r.json().get("history") or []
+            return token, backfill.polymarket_history.points(token, interval="1w", bucket_seconds=3600,
+                                                             timeout=backfill.TIMEOUT)
         except Exception:
             return token, []
 
@@ -77,7 +75,7 @@ def fill_daily_gaps_from_hourly():
         for token, hist in pool.map(hourly, tokens):
             have = {ts // 86400 for (ts,) in conn.execute(
                 "SELECT ts FROM pm_daily WHERE token = ? AND ts % 86400 < 900", (token,))}
-            points = sorted((int(h["t"]), float(h["p"])) for h in hist)
+            points = sorted(hist)
             if not points:
                 continue
             for day in range(points[0][0] // 86400 + 1, points[-1][0] // 86400 + 1):

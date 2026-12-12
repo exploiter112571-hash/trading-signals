@@ -180,7 +180,9 @@ def back_online_message(prev_ts, now_ts):
 
 # --- component: prediction-market 24h delta ---
 
-CLOB_HISTORY_URL = "https://clob.polymarket.com/prices-history"
+import polymarket_history  # noqa: E402  (the CLOB endpoint was retired ~2026-12-10)
+
+CLOB_HISTORY_URL = polymarket_history.URL
 HISTORY_TIMEOUT_SECONDS = 6
 HISTORY_MAX_FAILURES = 3      # stop asking Polymarket after this many errors in one run
 FRESH_MARKET_SECONDS = 60 * 60  # only backfill markets seen in the last hour
@@ -212,11 +214,10 @@ def backfill_old_price(conn, slug, now_ts, state):
     if not tok:
         return None
     try:
-        resp = requests.get(CLOB_HISTORY_URL, params={"market": tok[0], "startTs": lo, "endTs": hi, "fidelity": 60},
-                            timeout=HISTORY_TIMEOUT_SECONDS)
-        resp.raise_for_status()
-        points = [pt for pt in resp.json().get("history", []) if lo <= pt["t"] <= hi]
-    except (requests.RequestException, ValueError, KeyError, TypeError):
+        points = [{"t": t, "p": p} for t, p in polymarket_history.points(
+            tok[0], start=lo, end=hi + 1, bucket_seconds=3600, timeout=HISTORY_TIMEOUT_SECONDS, retries=2)
+            if lo <= t <= hi]
+    except (polymarket_history.HistoryError, ValueError, KeyError, TypeError):
         state["failures"] += 1
         return None
     if not points:
