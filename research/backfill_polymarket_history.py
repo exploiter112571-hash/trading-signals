@@ -204,6 +204,7 @@ def main():
                 print(f"{done}/{len(todo)} histories", flush=True)
     conn.commit()
     print(f"done at {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC: {done} histories stored")
+    return done, len(todo)
 
 
 if __name__ == "__main__":

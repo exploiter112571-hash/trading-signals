@@ -43,3 +43,35 @@ def test_a_local_run_counts_even_when_it_logged_nothing_new(tmp_path, monkeypatc
     assert not pm_daily_signal.already_ran_today()
     pm_daily_signal.mark_ran_today()
     assert pm_daily_signal.already_ran_today()
+
+
+def test_all_downloads_failing_warns_once_a_day_and_retries(tmp_path, monkeypatch):
+    """2026-12-10: Polymarket retired its endpoint and every daily run stored
+    0 histories without telling anyone. Now: one Telegram a day, no 'ran today'
+    mark (so the next hourly run retries), and nothing logged from stale data."""
+    conn = make_db(tmp_path, monkeypatch)
+    sent, steps = [], []
+    monkeypatch.setattr(pm_daily_signal.backfill, "main", lambda: (0, 62))
+    monkeypatch.setattr(pm_daily_signal, "send_telegram_message", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(pm_daily_signal, "fill_daily_gaps_from_hourly", lambda: steps.append("fill"))
+    monkeypatch.setattr(pm_daily_signal, "mark_ran_today", lambda: steps.append("mark"))
+    monkeypatch.setattr(pm_daily_signal, "already_ran_today", lambda: False)
+    pm_daily_signal.main()
+    pm_daily_signal.main()
+    assert len(sent) == 1 and "failed for all 62 markets" in sent[0] and "pm3_z" not in sent[0]
+    assert steps == []
+
+
+def test_partial_downloads_carry_on(tmp_path, monkeypatch):
+    make_db(tmp_path, monkeypatch)
+    steps = []
+    monkeypatch.setattr(pm_daily_signal.backfill, "main", lambda: (60, 62))
+    monkeypatch.setattr(pm_daily_signal, "send_telegram_message", lambda text: steps.append("warn") or True)
+    monkeypatch.setattr(pm_daily_signal, "fill_daily_gaps_from_hourly", lambda: steps.append("fill"))
+    monkeypatch.setattr(pm_daily_signal, "mark_ran_today", lambda: steps.append("mark") or (_ for _ in ()).throw(StopIteration))
+    monkeypatch.setattr(pm_daily_signal, "already_ran_today", lambda: False)
+    try:
+        pm_daily_signal.main()
+    except StopIteration:
+        pass
+    assert steps == ["fill", "mark"]

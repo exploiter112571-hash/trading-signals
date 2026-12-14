@@ -22,6 +22,7 @@ restarts the forward record (note the date in that file).
 import os
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -135,11 +136,45 @@ def mark_ran_today():
     conn.close()
 
 
+SOURCE_ALERTS = "CREATE TABLE IF NOT EXISTS pm_source_alerts (day TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)"
+
+
+def warn_source_down(wanted):
+    """Telegram the owner, at most once per UTC day, that no price history
+    could be downloaded. Carries no index values."""
+    msg = (f"pm3-v1 daily job: price history download failed for all {wanted} markets "
+           f"({datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC). The record cannot advance until "
+           f"Polymarket's price-history API answers again; retrying hourly. See pm_daily_signal.log.")
+    print(msg, flush=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(SOURCE_ALERTS)
+    day = datetime.now(timezone.utc).date().isoformat()
+    if conn.execute("SELECT 1 FROM pm_source_alerts WHERE day = ?", (day,)).fetchone():
+        conn.close()
+        return
+    try:
+        sent = send_telegram_message(msg)
+    except Exception as exc:
+        print(f"(Telegram not sent: {exc})")
+        sent = False
+    if sent:
+        conn.execute("INSERT OR IGNORE INTO pm_source_alerts VALUES (?, ?)", (day, int(time.time())))
+        conn.commit()
+    conn.close()
+
+
 def main():
     if already_ran_today() and "--force" not in sys.argv:
         return
     print(f"--- {datetime.now().isoformat(timespec='seconds')}", flush=True)
-    backfill.main()
+    done, wanted = backfill.main() or (None, None)
+    if wanted and not done:
+        # Every price download failed (Polymarket's API down or changed, as on
+        # 2026-12-10 when its old endpoint was retired): the record cannot
+        # advance. Say so once a day, and do not mark today as run, so the next
+        # hourly run tries again instead of waiting until tomorrow.
+        warn_source_down(wanted)
+        return
     fill_daily_gaps_from_hourly()
     mark_ran_today()  # research.db now has the day's prices, whatever gets logged below
     idx = pm_signal.build_index().dropna(subset=["pm3_z"])
