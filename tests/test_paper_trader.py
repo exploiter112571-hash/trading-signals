@@ -550,3 +550,45 @@ def test_stop_hit_while_its_cancel_was_pending_is_recorded(env):
     pt.run(b, conn, dry=False)
     assert legs(conn)["XLE"]["status"] == "stopped" and legs(conn)["XLE"]["exit_price"] == 50.0
     assert pt.ref("2027-01-04", "XLE", "exit") not in b.placed
+
+
+def test_alpaca_near_close_mode_places_day_orders_only_just_before_the_close(monkeypatch):
+    from datetime import datetime
+    et = pt.ET
+    sessions = [(d, datetime(d.year, d.month, d.day, 16, 0, tzinfo=et)) for d in WEEKS]
+    at = lambda d, h, m=0: datetime(d.year, d.month, d.day, h, m, tzinfo=et)  # noqa: E731
+    t = pt.alpaca_near_close_target
+    assert t(sessions, at(WEEKS[1], 10)) == (WEEKS[1], False)          # too early
+    assert t(sessions, at(WEEKS[1], 15, 48)) == (WEEKS[1], True)       # in the window
+    assert t(sessions, at(WEEKS[1], 15, 58)) == (WEEKS[1], False)      # too late
+    assert t(sessions, at(WEEKS[1], 19, 35)) == (WEEKS[2], False)      # evening: next session, wait
+    assert t(sessions, at(D("2027-01-09"), 15, 50)) == (WEEKS[5], False)  # Saturday
+    monkeypatch.setenv("ALPACA_KEY_ID", "k")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
+    http = FakeAlpacaHTTP()
+    b = pt.AlpacaBroker(session=http, near_close=True)
+    b.place_entry("2027-01-04", "BNO", 166, 52.8)
+    b.place_exit("2027-01-04", "XLE", 111)
+    assert [(o["type"], o["time_in_force"]) for o in http.posted] == [("market", "day")] * 2
+    monkeypatch.setenv("ALPACA_NEAR_CLOSE", "1")
+    assert pt.AlpacaBroker(session=FakeAlpacaHTTP()).tif == "day"
+    monkeypatch.delenv("ALPACA_NEAR_CLOSE")
+    assert pt.AlpacaBroker(session=FakeAlpacaHTTP()).tif == "cls"
+
+
+def test_ib_falls_back_to_yfinance_when_history_and_quotes_are_empty(monkeypatch):
+    from types import SimpleNamespace as NS
+    d1, d2 = date.today() - timedelta(days=3), date.today() - timedelta(days=2)  # calendar keeps days <= today
+    yf = {d1: (60.0, 59.0), d2: (61.0, 60.0)}
+    monkeypatch.setattr(pt, "yf_daily", lambda symbol, days=45: dict(yf))
+    b = pt.Broker.__new__(pt.Broker)
+    b._bars = {}
+    b.contract = lambda symbol: symbol
+    nan = float("nan")
+    b.ib = NS(reqHistoricalData=lambda *a, **k: [], reqMarketDataType=lambda n: None, sleep=lambda s: None,
+              reqMktData=lambda *a: NS(marketPrice=lambda: nan, close=nan),
+              reqContractDetails=lambda c: [NS(liquidSessions=lambda: [])])
+    assert b.bars("BNO") == yf
+    assert b.price("BNO") == 61.0
+    days, _, _ = b.calendar()
+    assert d1 in days and d2 in days

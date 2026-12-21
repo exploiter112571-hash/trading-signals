@@ -298,6 +298,19 @@ def notify(text):
         print(f"(Telegram not sent: {exc})")
 
 
+
+def yf_daily(symbol, days=45):
+    """{date: (close, low)} from yfinance, unadjusted (official closes). The
+    fallback when IB's historical data times out or its quote is empty."""
+    try:
+        import yfinance as yf
+        df = yf.Ticker(symbol).history(period=f"{days}d", interval="1d", auto_adjust=False)
+    except Exception as e:  # network, rate limit: callers treat {} as no data
+        print(f"yfinance {symbol}: {e}")
+        return {}
+    return {ts.date(): (float(r["Close"]), float(r["Low"])) for ts, r in df.iterrows()}
+
+
 class Broker:
     def __init__(self):
         from ib_insync import IB
@@ -324,7 +337,7 @@ class Broker:
         Past sessions from IB's daily bars, today's from its liquid hours."""
         c = self.contract(LEGS[0])
         bars = self.ib.reqHistoricalData(c, "", "30 D", "1 day", "TRADES", True, timeout=30)
-        days = {b.date for b in bars}
+        days = {b.date for b in bars} or set(yf_daily(LEGS[0]))  # IB timed out: yfinance
         now = datetime.now(timezone.utc)
         today = now.astimezone(ET).date()
         details = self.ib.reqContractDetails(c)[0]
@@ -342,6 +355,9 @@ class Broker:
         p = t.marketPrice()
         if not p or math.isnan(p) or p <= 0:
             p = t.close
+        if not p or math.isnan(p) or p <= 0:
+            last = sorted(yf_daily(symbol, 10).items())  # IB sent no quote: last close
+            p = last[-1][1][0] if last else None
         if not p or math.isnan(p) or p <= 0:
             raise RuntimeError(f"no price for {symbol}")
         return float(p)
@@ -372,7 +388,7 @@ class Broker:
         """{date: (close, low)} for the last ~30 sessions (official close, regular hours)."""
         if symbol not in self._bars:
             b = self.ib.reqHistoricalData(self.contract(symbol), "", "30 D", "1 day", "TRADES", True, timeout=30)
-            self._bars[symbol] = {x.date: (float(x.close), float(x.low)) for x in b}
+            self._bars[symbol] = {x.date: (float(x.close), float(x.low)) for x in b} or yf_daily(symbol)
         return self._bars[symbol]
 
     def open_order(self, order_ref):
@@ -456,6 +472,24 @@ def alpaca_target(sessions, now_et, cutoff_minutes=CUTOFF_MINUTES):
     return (later[0], True) if later else (today, False)
 
 
+# Alpaca's paper venue has no real closing auction: "cls" orders are worked
+# against the quote just before 16:00 ET and often expire unfilled (widely
+# reported by Alpaca users). With ALPACA_NEAR_CLOSE=1, orders are plain DAY market
+# orders placed in the last minutes before the close; the cloud runs a pass
+# then (pm3-cloud paper.yml, triggered at a set New York time).
+NEAR_CLOSE_WINDOW = (12, 2)  # minutes before the close: from, until
+
+
+def alpaca_near_close_target(sessions, now_et, window=NEAR_CLOSE_WINDOW):
+    """Like alpaca_target, for near-close DAY market orders: today's session
+    until its close (then the next one), placeable only inside the window."""
+    today = now_et.date()
+    for d, close in sessions:
+        if d >= today and now_et < close:
+            return d, d == today and close - timedelta(minutes=window[0]) <= now_et < close - timedelta(minutes=window[1])
+    return today, False
+
+
 class AlpacaBroker:
     """Same interface as Broker, on an Alpaca *paper* account (keys in
     ALPACA_KEY_ID / ALPACA_SECRET_KEY). Order and fill history is kept by
@@ -467,8 +501,10 @@ class AlpacaBroker:
 
     STOP_WITH_ENTRY = False
 
-    def __init__(self, session=None):
+    def __init__(self, session=None, near_close=None):
         import requests
+        self.near_close = os.environ.get("ALPACA_NEAR_CLOSE") == "1" if near_close is None else near_close
+        self.tif = "day" if self.near_close else "cls"
         self.http = session or requests.Session()
         self.http.headers.update({"APCA-API-KEY-ID": os.environ["ALPACA_KEY_ID"],
                                   "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET_KEY"]})
@@ -510,7 +546,7 @@ class AlpacaBroker:
                         end=(now_et.date() + timedelta(days=10)).isoformat())
         sessions = [(date.fromisoformat(c["date"]),
                      datetime.fromisoformat(f"{c['date']}T{c['close']}").replace(tzinfo=ET)) for c in cal]
-        target, can_place = alpaca_target(sessions, now_et)
+        target, can_place = (alpaca_near_close_target if self.near_close else alpaca_target)(sessions, now_et)
         return sorted(d for d, _ in sessions if d <= target), target, can_place
 
     def price(self, symbol):
@@ -553,7 +589,7 @@ class AlpacaBroker:
         return self._wrap(self._req("POST", ALPACA_TRADING + "/v2/orders", json=body))
 
     def place_entry(self, signal_day, symbol, qty, stop_price):
-        return self._order(symbol=symbol, qty=str(qty), side="buy", type="market", time_in_force="cls",
+        return self._order(symbol=symbol, qty=str(qty), side="buy", type="market", time_in_force=self.tif,
                            client_order_id=ref(signal_day, symbol, "entry")), None
 
     def place_stop(self, signal_day, symbol, qty, stop_price):
@@ -561,7 +597,7 @@ class AlpacaBroker:
                            time_in_force="gtc", client_order_id=ref(signal_day, symbol, "stop"))
 
     def place_exit(self, signal_day, symbol, qty):
-        return self._order(symbol=symbol, qty=str(qty), side="sell", type="market", time_in_force="cls",
+        return self._order(symbol=symbol, qty=str(qty), side="sell", type="market", time_in_force=self.tif,
                            client_order_id=ref(signal_day, symbol, "exit"))
 
     def cancel(self, trade):
