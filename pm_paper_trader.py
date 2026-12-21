@@ -434,6 +434,10 @@ class Broker:
 ALPACA_TRADING = "https://paper-api.alpaca.markets"  # paper only, hard-coded
 ALPACA_DATA = "https://data.alpaca.markets"
 ALPACA_QUEUE_FROM = (19, 0)  # ET: MOC ("cls") orders after 19:00 queue for the next session's close
+# Final statuses of a cancelled order (IB, Alpaca); anything else (PendingCancel,
+# pending_cancel, ...) is not a confirmed cancel.
+CANCELLED = ("Cancelled", "ApiCancelled", "canceled", "expired")
+
 ALPACA_OK = {"new", "accepted", "pending_new", "accepted_for_bidding", "held", "filled",
              "partially_filled", "calculated", "done_for_day"}
 
@@ -712,18 +716,34 @@ def run(broker, conn, dry):
         if dry:
             act(f"cancel stop and place MOC SELL {r['qty']:g} {sym} (signal {sd}{', LATE' if late else ''})")
             continue
-        stop = None if r["stop_cancelled"] else broker.open_order(ref(sd, sym, "stop"))
-        if not r["stop_cancelled"] and (stop is None or broker.cancel(stop) == "Filled"):
-            f = broker.fill(ref(sd, sym, "stop"))
+        # stop_cancelled: 0 = stop live, 2 = cancel asked for but not yet confirmed,
+        # 1 = cancel confirmed. The exit is placed only at 1: a stop still pending
+        # cancellation holds the shares, so the broker rejects the sell (Alpaca
+        # keeps an after-hours cancel pending until the next open).
+        sref = ref(sd, sym, "stop")
+        if r["stop_cancelled"] != 1:
+            stop = broker.open_order(sref)
+            if stop is not None and r["stop_cancelled"] == 2:
+                continue  # cancel still pending at the broker: try again next run
+            res = broker.cancel(stop) if stop is not None else None
+            if res is not None and res != "Filled" and res not in CANCELLED:
+                upsert(conn, sd, sym, stop_cancelled=2, note=f"stop cancel pending ({res}); exit waits for it")
+                alert_once(conn, f"stopcancel:{sd}:{sym}",
+                           f"pm3-v1 paper: {sym} (signal {sd}) stop cancel is pending ({res}); "
+                           "the exit is placed once the broker confirms it.")
+                continue
+            f = broker.fill(sref) if stop is None or res == "Filled" else None
             if f:
                 upsert(conn, sd, sym, status="stopped", exit_price=f[1], exit_time=f[2], exit_commission=f[3])
                 notify(f"pm3-v1 paper: {sym} stop hit at {f[1]:.2f} (signal {sd}).")
-            else:
+                continue
+            if stop is None and r["stop_cancelled"] != 2 or res == "Filled":
                 # Never sell without knowing the shares are still there.
                 upsert(conn, sd, sym, status="error", note="stop order not found at exit; nothing sold")
                 notify(f"pm3-v1 paper: {sym} (signal {sd}) stop order not found at exit; "
                        "nothing sold. Check the account by hand.")
-            continue
+                continue
+            # cancel confirmed: just now, or one left pending by an earlier run
         upsert(conn, sd, sym, stop_cancelled=1)
         if broker.open_order(ref(sd, sym, "exit")) or broker.fill(ref(sd, sym, "exit")):
             # Placed by an earlier run that died before recording it: never a second one.
