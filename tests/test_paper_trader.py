@@ -506,3 +506,47 @@ def test_gateway_down_alerts_after_a_while(risk, monkeypatch):
     with pytest.raises(SystemExit):
         pt.main()
     assert any("unreachable" in m for m in sent)
+
+
+def test_exit_waits_until_the_stop_cancel_is_confirmed(env):
+    """Alpaca keeps an after-hours cancel pending until the open, and the pending
+    stop still holds the shares: selling then is rejected. Wait for the cancel."""
+    conn, b = env
+    entered_while_off(conn, b)
+    pending = {pt.ref("2027-01-04", "XLE", "stop")}
+
+    def cancel(trade):
+        if trade.order.orderRef in pending:
+            return "pending_cancel"  # still open at the broker
+        b.open.pop(trade.order.orderRef, None)
+        return "canceled"
+    b.cancel = cancel
+    b.today = WEEKS[6]
+    pt.run(b, conn, dry=False)
+    l = legs(conn)
+    assert l["BNO"]["status"] == "exit_placed"
+    assert l["XLE"]["status"] == "open" and l["XLE"]["stop_cancelled"] == 2
+    assert pt.ref("2027-01-04", "XLE", "exit") not in b.placed
+
+    pt.run(b, conn, dry=False)  # still pending: nothing new
+    assert pt.ref("2027-01-04", "XLE", "exit") not in b.placed
+
+    b.open.pop(pt.ref("2027-01-04", "XLE", "stop"))  # the cancel went through at the open
+    pt.run(b, conn, dry=False)
+    l = legs(conn)
+    assert l["XLE"]["status"] == "exit_placed" and l["XLE"]["stop_cancelled"] == 1
+    assert l["XLE"]["exit_late"] == 0  # same session: still on time
+
+
+def test_stop_hit_while_its_cancel_was_pending_is_recorded(env):
+    conn, b = env
+    entered_while_off(conn, b)
+    b.cancel = lambda trade: "pending_cancel"
+    b.today = WEEKS[6]
+    pt.run(b, conn, dry=False)
+    sref = pt.ref("2027-01-04", "XLE", "stop")
+    b.open.pop(sref)
+    b.fills[sref] = (111, 50.0, "t", 0.0)
+    pt.run(b, conn, dry=False)
+    assert legs(conn)["XLE"]["status"] == "stopped" and legs(conn)["XLE"]["exit_price"] == 50.0
+    assert pt.ref("2027-01-04", "XLE", "exit") not in b.placed
